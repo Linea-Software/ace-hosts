@@ -26,8 +26,10 @@ from ace_anime_discovery.taxonomy import CONTENT_TYPES, Evidence, is_shared, saf
 
 logger = logging.getLogger("ace-hosts.anime-crawler")
 
+DEFAULT_MAX_JOINED_ATTEMPTS = 600
+
 _DISCOVERY_SOURCE_CLASSES = (
-    "catalog", "brave-search", "joined-candidate", "outbound", "other",
+    "catalog", "brave-search", "redirect", "outbound", "other",
 )
 
 # Permanent/dead-host failures use longer exponential backoff than transient
@@ -58,6 +60,8 @@ def _scheduler_source_class(source: str) -> str:
         return "joined-candidate"
     if source.startswith("brave-search:"):
         return "brave-search"
+    if source.startswith("redirect:"):
+        return "redirect"
     if source.startswith("outbound:"):
         return "outbound"
     return "other"
@@ -75,13 +79,20 @@ def _retry_delay_seconds(error: str, attempts: int) -> float:
 class Frontier:
     """All state mutations happen on the parent thread and are committed early."""
 
-    def __init__(self, path: Path) -> None:
+    def __init__(
+        self,
+        path: Path,
+        *,
+        max_joined_attempts: int | None = DEFAULT_MAX_JOINED_ATTEMPTS,
+    ) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         self.conn: sqlite3.Connection = sqlite3.connect(path)
         self.duplicate_urls: int = 0
         self.queued_this_run: Counter[str] = Counter()
         self.enqueue_rejections: Counter[str] = Counter()
         self.queued_hosts: set[str] = set()
+        self.max_joined_attempts: int | None = max_joined_attempts
+        self.joined_attempts_this_run: int = 0
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.executescript("""
             CREATE TABLE IF NOT EXISTS frontier (
@@ -289,6 +300,7 @@ class Frontier:
             "WHEN source='catalog' THEN 'catalog' "
             "WHEN source='joined-candidate' THEN 'joined-candidate' "
             "WHEN source LIKE 'brave-search:%' THEN 'brave-search' "
+            "WHEN source LIKE 'redirect:%' THEN 'redirect' "
             "WHEN source LIKE 'outbound:%' THEN 'outbound' "
             "ELSE 'other' END"
         )
@@ -348,7 +360,7 @@ class Frontier:
                 "SELECT value FROM run_state WHERE key='frontier_scheduler_version'"
             ).fetchone(),
         )
-        if version is None or version[0] < 2:
+        if version is None or version[0] < 3:
             with self.conn:
                 self.conn.execute("DELETE FROM frontier_schedule")
                 self.conn.execute(f"""
@@ -380,7 +392,7 @@ class Frontier:
                 """)
                 self.conn.execute(
                     "INSERT OR REPLACE INTO run_state(key,value) "
-                    "VALUES('frontier_scheduler_version',2)"
+                    "VALUES('frontier_scheduler_version',3)"
                 )
         self.conn.executemany(
             "INSERT OR IGNORE INTO frontier_scheduler_cursor(lane) VALUES(?)",
@@ -595,7 +607,12 @@ class Frontier:
         return removed
 
     def _next_scheduled_row(
-        self, lane: int, now: float, *, source_class: str | None = None,
+        self,
+        lane: int,
+        now: float,
+        *,
+        source_class: str | None = None,
+        exclude_joined: bool = False,
     ) -> tuple[str, str, int, str, str, float] | None:
         """Seek the next eligible host (or due timestamp) using queue indexes."""
         cursor = cast(
@@ -606,12 +623,13 @@ class Frontier:
             ).fetchone(),
         )
         if lane != 3 and not cursor[0] and source_class is None:
+            joined_filter = " AND f.source!='joined-candidate'" if exclude_joined else ""
             first = cast(
                 tuple[str, str, int, str, str, float] | None,
-                self.conn.execute("""
+                self.conn.execute(f"""
                     SELECT f.url,f.host,f.depth,f.source,f.kind,0.0
                     FROM frontier AS f
-                    WHERE f.status='pending' AND f.schedule_lane=?
+                    WHERE f.status='pending' AND f.schedule_lane=?{joined_filter}
                       AND NOT EXISTS(
                           SELECT 1 FROM exhausted_hosts AS e WHERE e.host=f.host
                       )
@@ -646,6 +664,11 @@ class Frontier:
         if source_class is not None:
             base += " AND s.source_class=?"
             args_prefix += (source_class,)
+        elif exclude_joined:
+            if lane == 3:
+                base += " AND f.source!='joined-candidate'"
+            else:
+                base += " AND s.source_class!='joined-candidate'"
         for after in (True, False):
             if lane == 3:
                 suffix = " AND s.ready_at<=?"
@@ -700,6 +723,10 @@ class Frontier:
                     [(host,) for host in active_hosts],
                 )
             for _ in range(limit):
+                joined_allowed = (
+                    self.max_joined_attempts is None
+                    or self.joined_attempts_this_run < self.max_joined_attempts
+                )
                 for offset in range(4):
                     lane = (turn + offset) % 4
                     if lane == 0:
@@ -713,7 +740,9 @@ class Frontier:
                             lane, now, source_class="verification-homepage"
                         )
                         if candidate is None and host_cursor is not None and not host_cursor[0]:
-                            candidate = self._next_scheduled_row(lane, now)
+                            candidate = self._next_scheduled_row(
+                                lane, now, exclude_joined=True
+                            )
                         if candidate is None:
                             for source_offset in range(len(_DISCOVERY_SOURCE_CLASSES)):
                                 group = _DISCOVERY_SOURCE_CLASSES[
@@ -725,14 +754,22 @@ class Frontier:
                                 )
                                 if candidate is not None:
                                     break
+                        if candidate is None and joined_allowed:
+                            candidate = self._next_scheduled_row(
+                                lane, now, source_class="joined-candidate"
+                            )
                     else:
-                        candidate = self._next_scheduled_row(lane, now)
+                        candidate = self._next_scheduled_row(
+                            lane, now, exclude_joined=not joined_allowed
+                        )
                     if candidate is not None:
                         break
                 else:
                     break
                 url, host, depth, source, kind, due = candidate
                 chosen.append(CrawlPage(url, depth, source, kind))
+                if source == "joined-candidate":
+                    self.joined_attempts_this_run += 1
                 self.conn.execute(
                     "INSERT OR IGNORE INTO claimed_batch(host) VALUES(?)", (host,)
                 )

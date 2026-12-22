@@ -453,6 +453,7 @@ class DiscoveryArgs(argparse.Namespace):
     crawl_pages_per_domain: int = 3
     crawl_seed_hosts: int = 1200
     crawl_joined_hosts: int = 1500
+    crawl_joined_attempts: int = 600
     crawl_search_queries: int = 24
     crawl_state: Path = utils.PROJECT_ROOT / "downloads" / "anime-discovery" / "crawl-state.sqlite"
     crawl_query_templates: Path | None = None
@@ -510,6 +511,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--crawl-joined-hosts", type=int, default=1500,
         help="Unreviewed joined domains sampled per run (0 to disable)",
+    )
+    parser.add_argument(
+        "--crawl-joined-attempts", type=int, default=600,
+        help="Maximum joined-candidate hosts attempted per run (0 to disable)",
     )
     parser.add_argument(
         "--crawl-search-queries", type=int, default=24,
@@ -604,6 +609,7 @@ def main(argv: list[str] | None = None) -> int:
                     max_browser=args.max_browser_sites if args.browser_fallback else 0,
                     max_seed_hosts=args.crawl_seed_hosts,
                     max_joined_hosts=args.crawl_joined_hosts,
+                    max_joined_attempts=args.crawl_joined_attempts,
                     max_search_queries=args.crawl_search_queries,
                     report_path=args.output_dir / "crawl-report.sqlite",
                 ),

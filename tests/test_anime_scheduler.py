@@ -4,7 +4,7 @@ from __future__ import annotations
 import sqlite3
 from pathlib import Path
 
-from ace_anime_discovery.anime_crawler import CrawlConfig, Frontier, WebCrawler
+from ace_anime_discovery.anime_crawler import CrawlConfig, CrawlPage, Frontier, WebCrawler
 from ace_anime_discovery.anime_discovery import Evidence
 from ace_anime_discovery.anime_search import search_queries
 
@@ -450,7 +450,7 @@ def test_legacy_evidence_with_unknown_age_is_not_fresh(tmp_path: Path) -> None:
 def test_sources_receive_fair_homepage_slots_with_adversarial_hostnames(
     tmp_path: Path,
 ) -> None:
-    """A huge alphabetically early catalog cannot starve late joined leads."""
+    """A huge alphabetically early catalog cannot starve late search leads."""
     frontier = Frontier(tmp_path / "source-fairness.sqlite")
     try:
         for i in range(40):
@@ -460,14 +460,14 @@ def test_sources_receive_fair_homepage_slots_with_adversarial_hostnames(
             )
         for i in range(40):
             assert frontier.add(
-                f"https://z-joined-{i:03d}.example.org/", depth=0,
-                source="joined-candidate", priority=10,
+                f"https://z-search-{i:03d}.example.org/", depth=0,
+                source="brave-search:en", priority=50,
             )
         selected = [frontier.claim(1, 1)[0] for _ in range(10)]
         sources = [page.source for page in selected]
         assert sources[0] == "catalog"  # Initial priority is honored.
         assert sources.count("catalog") >= 3
-        assert sources.count("joined-candidate") >= 3
+        assert sources.count("brave-search:en") >= 3
         assert all(page.url.startswith("https://") for page in selected)
     finally:
         frontier.close()
@@ -483,7 +483,7 @@ def test_source_rotation_survives_restart_without_losing_priority(
             assert first.add(f"https://a-{i}.example.org/", depth=0,
                              source="catalog", priority=60)
             assert first.add(f"https://z-{i}.example.org/", depth=0,
-                             source="joined-candidate", priority=10)
+                             source="brave-search:en", priority=50)
         page = first.claim(1, 1)[0]
         assert page.source == "catalog"
         first.complete(page)
@@ -494,7 +494,108 @@ def test_source_rotation_survives_restart_without_losing_priority(
         # No inflight pages remain; both source-rotation and per-lane cursors
         # should survive without resetting a previously completed page.
         next_page = reopened.claim(1, 1)[0]
-        assert next_page.source == "joined-candidate"
+        assert next_page.source == "brave-search:en"
         assert next_page.url != page.url
     finally:
         reopened.close()
+
+
+def test_joined_backlog_cannot_starve_high_value_sources(tmp_path: Path) -> None:
+    """Thousands of pending joined-candidate rows must not starve catalog/redirect/internal."""
+    frontier = Frontier(tmp_path / "joined-starvation.sqlite", max_joined_attempts=3)
+    try:
+        for i in range(500):
+            assert frontier.add(
+                f"https://aaa-joined-{i:04d}.example.org/", depth=0,
+                source="joined-candidate", priority=20,
+            )
+        assert frontier.add(
+            "https://zzz-catalog.example.org/", depth=0,
+            source="catalog", priority=35,
+        )
+        assert frontier.add(
+            "https://zzz-redirect.example.org/", depth=1,
+            source="redirect:seed.example.org", priority=85,
+        )
+        assert frontier.add(
+            "https://zzz-search.example.org/", depth=0,
+            source="brave-search:en", priority=85,
+        )
+        assert frontier.add(
+            "https://zzz-internal.example.org/manga/alpha", depth=1,
+            source="internal:zzz-internal.example.org", priority=80,
+        )
+
+        claimed: list[CrawlPage] = []
+        while batch := frontier.claim(4, max_pages_domain=2):
+            claimed.extend(batch)
+            for page in batch:
+                frontier.complete(page)
+
+        sources = [page.source for page in claimed]
+        first_four = set(sources[:4])
+        assert "redirect:seed.example.org" in first_four
+        assert "catalog" in first_four
+        assert "brave-search:en" in first_four
+        assert "internal:zzz-internal.example.org" in first_four
+        # joined-candidate is strictly capped at max_joined_attempts=3.
+        assert sources.count("joined-candidate") == 3
+        assert frontier.joined_attempts_this_run == 3
+    finally:
+        frontier.close()
+
+
+def test_joined_attempt_cap_zero_and_recheck_enforcement(tmp_path: Path) -> None:
+    """max_joined_attempts=0 blocks both new and due recheck joined-candidate claims."""
+    path = tmp_path / "joined-cap.sqlite"
+    frontier = Frontier(path, max_joined_attempts=1)
+    try:
+        assert frontier.add("https://j1.example.org/", depth=0, source="joined-candidate")
+        assert frontier.add("https://j2.example.org/", depth=0, source="joined-candidate")
+        first = frontier.claim(2, max_pages_domain=1)
+        assert len(first) == 1
+        frontier.complete(first[0])
+        frontier.conn.execute("UPDATE frontier SET next_check=1 WHERE url=?", (first[0].url,))
+        assert frontier.claim(2, max_pages_domain=1) == []
+    finally:
+        frontier.close()
+
+    reopened = Frontier(path, max_joined_attempts=0)
+    try:
+        assert reopened.claim(4, max_pages_domain=2) == []
+        assert reopened.joined_attempts_this_run == 0
+    finally:
+        reopened.close()
+
+
+def test_crawler_respects_max_joined_attempts_config(tmp_path: Path) -> None:
+    from ace_anime_discovery.anime_crawler import PageResponse
+
+    fetched: list[str] = []
+
+    def fetch(url: str, _budget: object, **_kwargs: object) -> PageResponse:
+        fetched.append(url)
+        return PageResponse(404, "text/plain", b"")
+
+    crawler = WebCrawler(
+        CrawlConfig(
+            tmp_path / "config-cap.sqlite",
+            max_browser=0,
+            delay=0,
+            max_requests=50,
+            max_joined_hosts=10,
+            max_joined_attempts=2,
+        ),
+        fetch=fetch,
+    )
+    try:
+        crawler.seed_joined([f"j{i}.example.org" for i in range(6)])
+        stats = crawler.run()
+        current = stats["current_run"]
+        assert isinstance(current, dict)
+        assert current["joined_attempts"] == 2
+        assert current["max_joined_attempts"] == 2
+    finally:
+        crawler.close()
+    homepage_fetches = [u for u in fetched if not u.endswith("/robots.txt")]
+    assert len(homepage_fetches) == 2

@@ -37,6 +37,7 @@ from ace_anime_discovery.anime_diagnostics import source_group
 from ace_anime_discovery.anime_run_report import RunReport
 from ace_anime_discovery.anime_search import parse_brave_results, search_queries
 from ace_anime_discovery.frontier import (
+    DEFAULT_MAX_JOINED_ATTEMPTS,
     CrawlPage,
     Frontier,
     _DISCOVERY_SOURCE_CLASSES,  # pyright: ignore[reportPrivateUsage]
@@ -133,6 +134,7 @@ class CrawlConfig:
     max_search_queries: int = 24
     max_seed_hosts: int = 1200
     max_joined_hosts: int = 1500
+    max_joined_attempts: int = DEFAULT_MAX_JOINED_ATTEMPTS
     report_path: Path | None = None
 
     def validate(self) -> None:
@@ -146,7 +148,8 @@ class CrawlConfig:
                 not 0 <= self.max_browser <= 30 or
                 not 0 <= self.max_search_queries <= 300 or
                 not 0 <= self.max_seed_hosts <= 10_000 or
-                not 0 <= self.max_joined_hosts <= 10_000):
+                not 0 <= self.max_joined_hosts <= 10_000 or
+                not 0 <= self.max_joined_attempts <= 10_000):
             raise ValueError("invalid bounded crawler configuration")
 
 
@@ -174,7 +177,9 @@ class WebCrawler:
     ) -> None:
         config.validate()
         self.config: CrawlConfig = config
-        self.frontier: Frontier = Frontier(config.state_path)
+        self.frontier: Frontier = Frontier(
+            config.state_path, max_joined_attempts=config.max_joined_attempts,
+        )
         self.frontier.register_skip_hosts(skip_hosts)
         self.budget: RequestBudget = RequestBudget(config.max_requests, config.max_seconds)
         if fetch is None:
@@ -874,6 +879,8 @@ class WebCrawler:
             "page_outcomes": dict(sorted(self._run_outcomes.items())),
             "queued_urls_by_source": dict(sorted(self.frontier.queued_this_run.items())),
             "enqueue_rejections": dict(sorted(self.frontier.enqueue_rejections.items())),
+            "joined_attempts": self.frontier.joined_attempts_this_run,
+            "max_joined_attempts": self.config.max_joined_attempts,
             "robots_missing_hosts": len(self._robots_missing),
             "robots_errors": dict(sorted(Counter(self._robots_failures.values()).items())),
         }
