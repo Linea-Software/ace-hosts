@@ -218,6 +218,8 @@ The independent [ace-anime-discovery Python package](packages/ace-anime-discover
 
 For source evidence, conservative filtering, scraping safeguards, licenses and manual approval, see [Anime/Manga discovery documentation](docs/anime-manga-discovery.md).
 
+**Reusable discovery core & other categories:** shared pinned-DNS HTTP (with TLS reuse, TTL DNS cache, and keep-alive), `robots.txt`, URL policy, HTML helpers, SQLite frontier, and continuous `FIRST_COMPLETED` scheduling live in [`packages/ace-discovery-core`](packages/ace-discovery-core/README.md). Distinct crawlers for **`streaming`**, **`ai-tools`**, and **`gambling`** live in [`packages/ace-category-crawlers`](packages/ace-category-crawlers/README.md) (`uv run ace-category-discover --category <name>`) and have an on-demand [Category Discovery](https://github.com/Linea-Software/ace-hosts/actions/workflows/category-discovery.yml) workflow.
+
 ## Built-in categories and sources
 
 The catalog intentionally targets **behavioural/distraction blocking**, not a

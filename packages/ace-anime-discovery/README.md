@@ -18,14 +18,17 @@ The pipeline loads the currently downloaded catalogs and joined input produced b
 
 ## Module Layout
 
-- `taxonomy.py`: canonical hostname validation, shared-infrastructure rules, genre taxonomy and `Evidence` records.
+Shared crawling primitives (`domain.py`, `policy.py`, `net.py`, `robots.py`, `html_helpers.py`, `profile.py`, `frontier.py`, `runner.py`) live in `packages/ace-discovery-core`. Within `ace_anime_discovery`:
+
+- `taxonomy.py`: anime/manga genre taxonomy, route hints and re-exports of shared domain/segment rules.
 - `catalogs.py`: extension catalog registry (including active community anime catalogs sharing their ecosystem family) and adapters.
-- `http_client.py`: pinned-DNS HTTPS client, URL normalization and request/time budget.
+- `http_client.py`, `anime_crawl_policy.py`, `utils.py`: compatibility re-exports from `ace_discovery_core`.
 - `html_extract.py`: bounded Beautiful Soup 4 metadata extraction and non-content-filtered link ranking.
 - `frontier.py`: persistent SQLite frontier, 4-lane fair scheduler, already-covered host exclusion, persisted homepage genres and error-aware exponential backoff.
-- `anime_content_verification.py`: deterministic structural verification for anime episode/series pages, manga/webtoon readers and novel chapters.
-- `anime_crawler.py`: bounded robots-aware web crawler orchestrator.
-- `anime_discovery.py`: catalog fetching, candidate classification and discovery CLI.
+- `anime_content_verification.py`: deterministic structural verification for anime episode/series pages, manga/webtoon readers (including `srcset`, `<picture>`, and bounded `__NEXT_DATA__` arrays) and novel chapters.
+- `anime_crawler.py`: bounded robots-aware web crawler orchestrator using a continuous `FIRST_COMPLETED` pool, keep-alive pinned-DNS HTTP, topical-only sitemaps, and safe same-host `robots.txt` redirects.
+- `classifier.py`: candidate classification, eligibility evaluation, and report/summary generation.
+- `anime_discovery.py`: catalog fetching, legacy scraping helpers and discovery CLI.
 - `anime_run_report.py` & `anime_diagnostics.py`: per-run SQLite diagnostics artifact and source-yield reporting.
 - `propose_anime_sites.py`: maintainer-review PR proposal generator.
 
