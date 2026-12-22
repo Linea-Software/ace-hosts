@@ -11,9 +11,11 @@ import socket
 import ssl
 import threading
 import time
+import zlib
 from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass
+from typing import Protocol
 from urllib.parse import quote, unquote, urlsplit, urlunsplit
 
 from ace_discovery_core.domain import normalize_hostname
@@ -21,6 +23,7 @@ from ace_discovery_core.domain import normalize_hostname
 AGENT = "ace-hosts-discovery/1.0"
 MAX_HTML = 650_000
 MAX_ROBOTS = 100_000
+_READ_CHUNK_BYTES = 16_384
 _DEFAULT_DNS_TTL = 300.0
 _MAX_DNS_CACHE = 4096
 _MAX_IDLE_CONNECTIONS = 64
@@ -86,6 +89,87 @@ class PageResponse:
     content_type: str
     body: bytes
     location: str = ""
+
+
+class _ReadableResponse(Protocol):
+    def read(self, amt: int = -1) -> bytes: ...
+
+
+def _parse_content_length(raw: str) -> int:
+    text = raw.strip()
+    return int(text) if text.isdigit() else 0
+
+
+def _read_response_body(
+    response: _ReadableResponse,
+    *,
+    content_type: str,
+    content_encoding: str,
+    content_length: str,
+    max_bytes: int,
+    truncate: bool,
+) -> tuple[bytes, bool]:
+    """Read response body with bounded gzip decompression and optional HTML truncation.
+
+    Returns ``(body, was_truncated)``. Callers must close keep-alive connections
+    when ``was_truncated`` is True so unread bytes never bleed into subsequent requests.
+    """
+    is_gzip = content_encoding.lower().strip() in ("gzip", "x-gzip")
+    allow_truncate = truncate and "html" in content_type.lower()
+    declared = _parse_content_length(content_length)
+    if declared > max_bytes and not allow_truncate:
+        raise ValueError("response declared too large")
+
+    if not is_gzip:
+        data = response.read(max_bytes + 1)
+        if len(data) > max_bytes:
+            if allow_truncate:
+                return data[:max_bytes], True
+            raise ValueError("response exceeded byte limit")
+        return data, False
+
+    decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    out = bytearray()
+    wire_read = 0
+    wire_limit = max_bytes if allow_truncate else max_bytes + 1
+    try:
+        while True:
+            to_read = min(_READ_CHUNK_BYTES, wire_limit - wire_read)
+            if to_read <= 0:
+                if allow_truncate:
+                    return bytes(out), True
+                raise ValueError("response exceeded byte limit")
+            chunk = response.read(to_read)
+            if not chunk:
+                break
+            wire_read += len(chunk)
+            pending = chunk
+            while pending:
+                remaining = max_bytes - len(out)
+                if remaining <= 0:
+                    if allow_truncate:
+                        return bytes(out), True
+                    raise ValueError("response exceeded byte limit")
+                piece = decompressor.decompress(pending, max_length=remaining + 1)
+                if len(out) + len(piece) > max_bytes:
+                    if allow_truncate:
+                        out.extend(piece[:remaining])
+                        return bytes(out), True
+                    raise ValueError("response exceeded byte limit")
+                out.extend(piece)
+                pending = decompressor.unconsumed_tail
+        tail = decompressor.flush()
+        if tail:
+            remaining = max_bytes - len(out)
+            if len(tail) > remaining:
+                if allow_truncate:
+                    out.extend(tail[:remaining])
+                    return bytes(out), True
+                raise ValueError("response exceeded byte limit")
+            out.extend(tail)
+    except zlib.error as error:
+        raise ValueError("invalid gzip response") from error
+    return bytes(out), False
 
 
 class RequestBudget:
@@ -222,6 +306,7 @@ class PinnedHttpClient:
         timeout: float = 5,
         max_bytes: int = MAX_HTML,
         headers: dict[str, str] | None = None,
+        truncate: bool = False,
     ) -> PageResponse:
         normalized = normalize_url(url)
         if normalized is None:
@@ -237,6 +322,7 @@ class PinnedHttpClient:
         request_headers = {
             "User-Agent": AGENT,
             "Accept": "text/html,application/xml;q=0.9,*/*;q=0.1",
+            "Accept-Encoding": "gzip",
             "Connection": "keep-alive",
         }
         if headers:
@@ -247,14 +333,18 @@ class PinnedHttpClient:
             try:
                 conn.request("GET", target, headers=request_headers)
                 response = conn.getresponse()
-                if int(response.headers.get("content-length", "0") or "0") > max_bytes:
-                    raise ValueError("response declared too large")
-                data = response.read(max_bytes + 1)
-                if len(data) > max_bytes:
-                    raise ValueError("response exceeded byte limit")
+                data, truncated = _read_response_body(
+                    response,
+                    content_type=response.headers.get("content-type", ""),
+                    content_encoding=response.headers.get("content-encoding", ""),
+                    content_length=response.headers.get("content-length", ""),
+                    max_bytes=max_bytes,
+                    truncate=truncate,
+                )
                 conn_header = response.headers.get("connection", "").lower()
                 keep_alive = (
-                    response.version == 11
+                    not truncated
+                    and response.version == 11
                     and not response.will_close
                     and "close" not in conn_header
                 )
@@ -284,6 +374,7 @@ def safe_get(
     timeout: float = 5,
     max_bytes: int = MAX_HTML,
     headers: dict[str, str] | None = None,
+    truncate: bool = False,
 ) -> PageResponse:
     """HTTPS with pinned public IP, SNI/certificate for original host, no redirects."""
     normalized = normalize_url(url)
@@ -302,16 +393,20 @@ def safe_get(
         request_headers = {
             "User-Agent": AGENT,
             "Accept": "text/html,application/xml;q=0.9,*/*;q=0.1",
+            "Accept-Encoding": "gzip",
         }
         if headers:
             request_headers.update(headers)
         connection.request("GET", target, headers=request_headers)
         response = connection.getresponse()
-        if int(response.headers.get("content-length", "0") or "0") > max_bytes:
-            raise ValueError("response declared too large")
-        data = response.read(max_bytes + 1)
-        if len(data) > max_bytes:
-            raise ValueError("response exceeded byte limit")
+        data, _truncated = _read_response_body(
+            response,
+            content_type=response.headers.get("content-type", ""),
+            content_encoding=response.headers.get("content-encoding", ""),
+            content_length=response.headers.get("content-length", ""),
+            max_bytes=max_bytes,
+            truncate=truncate,
+        )
         return PageResponse(
             response.status,
             response.headers.get("content-type", ""),

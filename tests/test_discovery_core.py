@@ -350,3 +350,196 @@ def test_category_report_sqlite_and_markdown_summary(tmp_path: Path) -> None:
     assert "streambox.example.org" in md
     assert "partial.example.org" in md
     assert "robots-dns-error" in md
+
+
+class _StreamFakeResponse:
+    def __init__(
+        self,
+        *,
+        status: int = 200,
+        body: bytes = b"",
+        version: int = 11,
+        will_close: bool = False,
+        headers: dict[str, str] | None = None,
+    ) -> None:
+        self.status: int = status
+        self._body: bytes = body
+        self._offset: int = 0
+        self.version: int = version
+        self.will_close: bool = will_close
+        self.headers: dict[str, str] = {"content-type": "text/html", **(headers or {})}
+
+    def read(self, amt: int = -1) -> bytes:
+        if self._offset >= len(self._body):
+            return b""
+        if amt < 0:
+            chunk = self._body[self._offset:]
+            self._offset = len(self._body)
+            return chunk
+        chunk = self._body[self._offset:self._offset + amt]
+        self._offset += len(chunk)
+        return chunk
+
+
+def test_pinned_http_client_gzip_decompression_and_header(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import gzip
+
+    raw = b"<html><title>Compressed</title>" + (b"anime " * 500) + b"</html>"
+    compressed = gzip.compress(raw)
+    seen_headers: list[dict[str, str]] = []
+
+    class _GzipConn:
+        def __init__(self) -> None:
+            self.timeout: float = 5.0
+            self.close_count: int = 0
+
+        def request(self, _method: str, _target: str, *, headers: dict[str, str]) -> None:
+            seen_headers.append(dict(headers))
+
+        def getresponse(self) -> _StreamFakeResponse:
+            return _StreamFakeResponse(
+                body=compressed,
+                headers={
+                    "content-type": "text/html; charset=utf-8",
+                    "content-encoding": "gzip",
+                    "content-length": str(len(compressed)),
+                },
+            )
+
+        def close(self) -> None:
+            self.close_count += 1
+
+    def make_gzip_conn(
+        _host: str,
+        _ip: str,
+        _timeout: float,
+        _context: ssl.SSLContext,
+    ) -> _GzipConn:
+        return _GzipConn()
+
+    monkeypatch.setattr("ace_discovery_core.net._new_pinned_connection", make_gzip_conn)
+    client = PinnedHttpClient(resolver=lambda _h: ("93.184.216.34",))
+    try:
+        resp = client.get("https://gzip.example.org/", RequestBudget(5, 60.0), max_bytes=10_000)
+        assert resp.body == raw
+        assert seen_headers[0]["Accept-Encoding"] == "gzip"
+    finally:
+        client.close()
+
+
+def test_gzip_zip_bomb_capped_and_invalid_gzip_rejected(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import gzip
+
+    bomb = gzip.compress(b"A" * 200_000)
+    assert len(bomb) < 1000
+    created: list[object] = []
+
+    def make_conn(body: bytes, content_type: str = "text/html", encoding: str = "gzip") -> object:
+        class _Conn:
+            def __init__(self) -> None:
+                self.timeout: float = 5.0
+                self.close_count: int = 0
+
+            def request(self, _method: str, _target: str, *, headers: dict[str, str]) -> None:
+                del headers
+
+            def getresponse(self) -> _StreamFakeResponse:
+                return _StreamFakeResponse(
+                    body=body,
+                    headers={"content-type": content_type, "content-encoding": encoding},
+                )
+
+            def close(self) -> None:
+                self.close_count += 1
+
+        conn = _Conn()
+        created.append(conn)
+        return conn
+
+    def make_bomb_conn(
+        _host: str,
+        _ip: str,
+        _timeout: float,
+        _context: ssl.SSLContext,
+    ) -> object:
+        return make_conn(bomb)
+
+    def make_bad_conn(
+        _host: str,
+        _ip: str,
+        _timeout: float,
+        _context: ssl.SSLContext,
+    ) -> object:
+        return make_conn(b"not-valid-gzip")
+
+    client = PinnedHttpClient(resolver=lambda _h: ("93.184.216.34",))
+    try:
+        monkeypatch.setattr("ace_discovery_core.net._new_pinned_connection", make_bomb_conn)
+        with pytest.raises(ValueError, match="byte limit"):
+            client.get("https://bomb.example.org/", RequestBudget(5, 60.0), max_bytes=2048, truncate=False)
+
+        resp = client.get("https://bomb.example.org/html", RequestBudget(5, 60.0), max_bytes=2048, truncate=True)
+        assert len(resp.body) == 2048
+        # Truncated keep-alive connection must be closed, never reused.
+        assert getattr(created[-1], "close_count") == 1
+
+        monkeypatch.setattr("ace_discovery_core.net._new_pinned_connection", make_bad_conn)
+        with pytest.raises(ValueError, match="invalid gzip"):
+            client.get("https://bad.example.org/", RequestBudget(5, 60.0), max_bytes=2048, truncate=True)
+    finally:
+        client.close()
+
+
+def test_html_truncation_vs_strict_rejection_for_robots_and_json() -> None:
+    from ace_discovery_core.net import _read_response_body  # pyright: ignore[reportPrivateUsage]
+
+    oversized_html = b"<html><title>Big</title>" + (b"x" * 2000) + b"</html>"
+    html_resp = _StreamFakeResponse(body=oversized_html)
+    body, truncated = _read_response_body(
+        html_resp,
+        content_type="text/html",
+        content_encoding="",
+        content_length=str(len(oversized_html)),
+        max_bytes=512,
+        truncate=True,
+    )
+    assert truncated is True
+    assert body == oversized_html[:512]
+
+    strict_html = _StreamFakeResponse(body=oversized_html)
+    with pytest.raises(ValueError, match="too large"):
+        _read_response_body(
+            strict_html,
+            content_type="text/html",
+            content_encoding="",
+            content_length=str(len(oversized_html)),
+            max_bytes=512,
+            truncate=False,
+        )
+
+    # Non-HTML endpoints (robots.txt / JSON APIs) remain strictly rejected even if truncate=True.
+    json_resp = _StreamFakeResponse(body=b'{"items": "' + (b"a" * 2000) + b'"}')
+    with pytest.raises(ValueError, match="byte limit"):
+        _read_response_body(
+            json_resp,
+            content_type="application/json",
+            content_encoding="",
+            content_length="",
+            max_bytes=512,
+            truncate=True,
+        )
+
+    robots_resp = _StreamFakeResponse(body=b"User-agent: *\n" + (b"Disallow: /a\n" * 200))
+    with pytest.raises(ValueError, match="byte limit"):
+        _read_response_body(
+            robots_resp,
+            content_type="text/plain",
+            content_encoding="",
+            content_length="",
+            max_bytes=512,
+            truncate=False,
+        )

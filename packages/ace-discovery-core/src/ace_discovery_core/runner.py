@@ -115,7 +115,13 @@ class CategoryCrawler:
             if host and safe_hostname(host) and not self.frontier.is_skipped(host):
                 self.frontier.add(f"https://{host}/", depth=0, source="seed", priority=60)
 
-    def _request(self, url: str, *, max_bytes: int = MAX_HTML) -> PageResponse:
+    def _request(
+        self,
+        url: str,
+        *,
+        max_bytes: int = MAX_HTML,
+        truncate: bool = False,
+    ) -> PageResponse:
         parsed = urlsplit(url)
         host = parsed.hostname or ""
         is_robots = parsed.path == "/robots.txt"
@@ -127,7 +133,7 @@ class CategoryCrawler:
             self._last_host[host] = max(due, now) + self._host_delay.get(host, self.config.delay)
         if pause:
             time.sleep(pause)
-        return self.fetch(url, self.budget, timeout=timeout, max_bytes=max_bytes)
+        return self.fetch(url, self.budget, timeout=timeout, max_bytes=max_bytes, truncate=truncate)
 
     def _inspect(self, item: FrontierItem) -> _Inspected:
         host = item.host
@@ -140,7 +146,7 @@ class CategoryCrawler:
             return _Inspected(item, "", None, (), reason, self.robots.redirects.get(host))
         try:
             current_url = item.url
-            response = self._request(current_url)
+            response = self._request(current_url, truncate=True)
             seen = {current_url}
             for _ in range(3):
                 if response.status not in (301, 302, 307, 308):
@@ -161,7 +167,7 @@ class CategoryCrawler:
                     return _Inspected(item, "", None, (), "redirect-robots-denied")
                 seen.add(target)
                 current_url = target
-                response = self._request(current_url)
+                response = self._request(current_url, truncate=True)
             if response.status in (301, 302, 307, 308):
                 return _Inspected(item, "", None, (), "redirect-limit")
             if response.status in (401, 403, 429):

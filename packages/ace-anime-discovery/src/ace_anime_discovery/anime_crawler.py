@@ -322,6 +322,7 @@ class WebCrawler:
         *,
         max_bytes: int = MAX_HTML,
         headers: dict[str, str] | None = None,
+        truncate: bool = False,
     ) -> PageResponse:
         """Bounded per-host pacing and one retry for transient server failures."""
         parsed = urlsplit(url)
@@ -347,6 +348,7 @@ class WebCrawler:
                 response = self.fetch(
                     url, self.budget, timeout=request_timeout,
                     max_bytes=max_bytes, headers=headers,
+                    truncate=truncate,
                 )
             except Exception as error:
                 duration = time.monotonic() - started
@@ -457,7 +459,7 @@ class WebCrawler:
             )
         try:
             effective_url = page.url
-            response = self._request(effective_url)
+            response = self._request(effective_url, truncate=True)
             seen_redirects = {effective_url}
             for _ in range(3):
                 if response.status not in (301, 302, 307, 308):
@@ -482,7 +484,7 @@ class WebCrawler:
                     return InspectedPage(page, "", (), (), (), (), "redirect-robots-denied")
                 seen_redirects.add(target)
                 effective_url = target
-                response = self._request(effective_url)
+                response = self._request(effective_url, truncate=True)
             if response.status in (301, 302, 307, 308):
                 return InspectedPage(page, "", (), (), (), (), "redirect-limit")
             if response.status in (401, 403, 429):
