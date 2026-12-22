@@ -527,3 +527,120 @@ def test_compaction_analytics_views_and_markdown_report(tmp_path: Path) -> None:
     assert "## Content Verification Breakdown" in md
     assert "## Top Near-Miss Candidates" in md
     assert "near.example.org" in md
+
+
+def test_compaction_omits_run_touched_zero_evidence_dns_failures(tmp_path: Path) -> None:
+    from ace_anime_discovery.anime_run_report import RunReport, render_run_report_markdown
+
+    output = tmp_path / "compact-touched.sqlite"
+    report = RunReport(output, "run-touched")
+    dead_hosts = [f"dead-{i}.example.org" for i in range(1200)]
+    run_sources: dict[str, list[str]] = {
+        "near.example.org": ["catalog"],
+        "ready.example.org": ["internal"],
+    }
+    rows: list[dict[str, object]] = [
+        {
+            "hostname": "near.example.org",
+            "status": "review",
+            "review_eligible": False,
+            "independent_families": 1,
+            "joined": False,
+            "onsite_content_pages": 1,
+            "onsite_distinct_titles": 1,
+            "verification_method": "unverified-lead",
+            "evidence": ["site-internal-page:verified-content-page"],
+            "repositories": ["aidoku", "site-internal-page"],
+        },
+        {
+            "hostname": "ready.example.org",
+            "status": "website-verified",
+            "review_eligible": True,
+            "independent_families": 0,
+            "joined": False,
+            "onsite_content_pages": 2,
+            "onsite_distinct_titles": 2,
+            "verification_method": "multi-page-website",
+            "eligibility_path": "web-original",
+            "evidence": [
+                "site-homepage:html-title-description",
+                "site-internal-page:verified-content-page",
+            ],
+            "repositories": ["site-homepage", "site-internal-page"],
+        },
+        {
+            "hostname": "untouched-weak.example.org",
+            "status": "review",
+            "review_eligible": False,
+            "independent_families": 0,
+            "joined": True,
+            "onsite_content_pages": 0,
+            "onsite_distinct_titles": 0,
+            "eligibility_paths": [
+                {"path_code": "web-original", "qualified": False, "path_gaps": ["topical_homepage"], "required_checks": []},
+            ],
+            "evidence": ["joined-candidate:domain"],
+            "repositories": ["joined-candidate"],
+        },
+    ]
+    for host in dead_hosts:
+        report.record_http(host, "robots", error_code="gaierror", latency_ms=20, attempt=1)
+        report.record_page(host, "joined-candidate", "homepage", "robots-dns-error")
+        run_sources[host] = ["joined-candidate"]
+        rows.append({
+            "hostname": host,
+            "status": "review",
+            "review_eligible": False,
+            "independent_families": 0,
+            "joined": True,
+            "onsite_content_pages": 0,
+            "onsite_distinct_titles": 0,
+            "eligibility_paths": [
+                {"path_code": "web-original", "qualified": False, "path_gaps": ["topical_homepage"], "required_checks": []},
+            ],
+            "evidence": ["joined-candidate:domain"],
+            "repositories": ["joined-candidate"],
+        })
+    report.close()
+
+    diagnostics, decisions = summarize_candidates(rows, run_host_sources=run_sources)
+    finalize_run_report(
+        output,
+        run_id="run-touched",
+        summary={"candidate_domains": len(rows)},
+        report={
+            "current_run": {
+                "duration_seconds": 30.0,
+                "requests": len(dead_hosts),
+                "request_budget": 8000,
+                "funnel": {"attempted_hosts": len(run_sources)},
+            },
+            "lifetime_state": {"urls_discovered": len(rows)},
+            "diagnostics": diagnostics,
+        },
+        rows=rows,
+        decisions=decisions,
+        run_sources=run_sources,
+    )
+
+    assert output.stat().st_size < 15 * 1024 * 1024
+    with sqlite3.connect(output) as db:
+        kept = {
+            r[0] for r in cast(
+                list[tuple[str]], db.execute("SELECT hostname FROM candidates").fetchall()
+            )
+        }
+        assert kept == {"near.example.org", "ready.example.org"}
+        assert db.execute("SELECT COUNT(*) FROM eligibility_paths WHERE hostname='dead-0.example.org'").fetchone()[0] == 0
+        assert db.execute("SELECT COUNT(*) FROM eligibility_checks WHERE hostname='dead-0.example.org'").fetchone()[0] == 0
+        # Raw HTTP/page diagnostics remain fully queryable.
+        assert db.execute("SELECT COUNT(*) FROM http_requests WHERE failure_code='HTTP_DNS_V1'").fetchone()[0] == len(dead_hosts)
+        assert db.execute("SELECT COUNT(*) FROM page_events WHERE outcome='robots-dns-error'").fetchone()[0] == len(dead_hosts)
+        # Totals in run_metrics remain exact.
+        assert db.execute("SELECT value FROM run_metrics WHERE scope='candidate_snapshot' AND metric='candidates'").fetchone()[0] == len(rows)
+        assert db.execute("SELECT value FROM run_metrics WHERE scope='candidate_snapshot' AND metric='compacted_weak_leads'").fetchone()[0] == len(dead_hosts) + 1
+        assert db.execute("SELECT value FROM run_metrics WHERE scope='candidate_snapshot' AND metric='compacted_weak_leads_touched'").fetchone()[0] == len(dead_hosts)
+
+    md = render_run_report_markdown(output)
+    assert f"expanded: 2, compacted weak leads: {len(dead_hosts) + 1} ({len(dead_hosts)} touched this run)" in md
+    assert "near.example.org" in md

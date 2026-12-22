@@ -408,14 +408,18 @@ def finalize_run_report(path: Path, *,
     If the crawler had an early failure the artifact remains available with
     the events already persisted; this function runs only after classification.
     When ``compact_weak_leads`` is enabled (or auto-enabled above 1,000 rows),
-    untouched leads with no independent or on-site evidence are omitted from
-    the per-row tables while exact totals stay in metadata and run_metrics.
+    zero-evidence ``insufficient_verification`` leads whose only gap is
+    ``no_independent_or_onsite_evidence`` are omitted from the per-row tables
+    even when touched in the current run. Raw HTTP/page diagnostics remain in
+    ``http_requests`` and ``page_events`` and exact totals stay in ``metadata``
+    and ``run_metrics``.
     """
     if not path.is_file():
         raise ValueError(f"missing run report database: {path}")
     should_compact = len(rows) > 1000 if compact_weak_leads is None else compact_weak_leads
     touched_hosts = set(run_sources or {})
     compacted_weak_leads = 0
+    compacted_weak_leads_touched = 0
     with sqlite3.connect(path) as db:
         db.execute("PRAGMA foreign_keys=ON")
         db.executescript(_ANALYTICS_VIEWS)
@@ -443,16 +447,25 @@ def finalize_run_report(path: Path, *,
             detail = decisions_by_host.get(host, {})
             gaps = detail.get("missing_evidence", [])
             decision = str(detail.get("code", "unknown"))
-            is_weak_untouched = (
+            families_raw = row.get("independent_families")
+            pages_raw = row.get("onsite_content_pages")
+            has_no_actionable_evidence = (
+                (families_raw is None or (type(families_raw) is int and families_raw == 0))
+                and (pages_raw is None or (type(pages_raw) is int and pages_raw == 0))
+                and row.get("verification_method") != "website-observed"
+            )
+            is_weak_zero_evidence = (
                 should_compact
-                and host not in touched_hosts
                 and decision == "insufficient_verification"
                 and detail.get("review_eligible") is not True
                 and isinstance(gaps, list)
                 and gaps == ["no_independent_or_onsite_evidence"]
+                and has_no_actionable_evidence
             )
-            if is_weak_untouched:
+            if is_weak_zero_evidence:
                 compacted_weak_leads += 1
+                if host in touched_hosts:
+                    compacted_weak_leads_touched += 1
                 continue
             # Deliberately omit origin URLs, query strings and untrusted page
             # text. Keep the structured signals needed to study classifications.
@@ -548,6 +561,7 @@ def finalize_run_report(path: Path, *,
         diagnostics["promising_missing_homepage"] = homepage_checks
         diagnostics["topical_homepages_without_content_inspection"] = len(topical - internal)
         diagnostics["compacted_weak_leads"] = compacted_weak_leads
+        diagnostics["compacted_weak_leads_touched"] = compacted_weak_leads_touched
         raw_yields = diagnostics.get("source_yield_current_run")
         yields = (cast(dict[str, object], raw_yields)
                   if isinstance(raw_yields, dict) else {})
@@ -593,6 +607,7 @@ def finalize_run_report(path: Path, *,
             ("lifetime_state", lifetime),
             ("candidate_snapshot", {"candidates": len(rows),
                                     "compacted_weak_leads": compacted_weak_leads,
+                                    "compacted_weak_leads_touched": compacted_weak_leads_touched,
                                     "review_eligible": sum(
                                         d.get("review_eligible") is True for d in decisions
                                     )}),
@@ -735,6 +750,15 @@ def render_run_report_markdown(path: Path) -> str:
         total_rejected = sum(cnt for _, cnt in rejected_rows)
         total_content = total_verified + total_rejected
         verify_rate = (100.0 * total_verified / total_content) if total_content else 0.0
+        compacted_total = _as_int(snapshot.get("compacted_weak_leads"))
+        compacted_touched = _as_int(snapshot.get("compacted_weak_leads_touched"))
+        expanded_candidates = cast(
+            int,
+            db.execute("SELECT COUNT(*) FROM candidates").fetchone()[0],
+        )
+        compacted_detail = f"expanded: {expanded_candidates}, compacted weak leads: {compacted_total}"
+        if compacted_touched:
+            compacted_detail += f" ({compacted_touched} touched this run)"
 
         lines: list[str] = [
             "# Crawler Run Report",
@@ -744,8 +768,7 @@ def render_run_report_markdown(path: Path) -> str:
             f"- **Requests:** {requests} / {budget} ({req_per_s:.2f} req/s)",
             f"- **Sum of HTTP latency:** {total_http_s:.1f} s (effective parallelism: **{parallelism:.2f}x**)",
             f"- **Content verification rate:** {total_verified} / {total_content} (**{verify_rate:.1f}%**)",
-            f"- **Snapshot candidates:** {_as_int(snapshot.get('snapshot_candidates'))} "
-            + f"(compacted weak leads: {_as_int(snapshot.get('compacted_weak_leads'))})",
+            f"- **Snapshot candidates:** {_as_int(snapshot.get('snapshot_candidates'))} ({compacted_detail})",
             f"- **Lifetime frontier:** discovered={_as_int(lifetime.get('urls_discovered'))}, "
             + f"crawled={_as_int(lifetime.get('urls_crawled'))}, "
             + f"failed={_as_int(lifetime.get('urls_failed'))}, "
