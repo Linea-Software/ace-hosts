@@ -1,0 +1,328 @@
+"""Reusable continuous-pool category crawler and review-proposal helpers."""
+from __future__ import annotations
+
+import http.client
+import logging
+import ssl
+import threading
+import time
+from collections import Counter
+from collections.abc import Callable, Collection, Iterable
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from dataclasses import dataclass
+from pathlib import Path
+from urllib.parse import urljoin, urlsplit
+
+from ace_discovery_core.domain import (
+    atomic_write_lines,
+    iter_domains,
+    normalize_hostname,
+    safe_hostname,
+)
+from ace_discovery_core.frontier import CategoryFrontier, FrontierItem
+from ace_discovery_core.html_helpers import parse_html, rank_profile_links
+from ace_discovery_core.net import (
+    MAX_HTML,
+    PageResponse,
+    PinnedHttpClient,
+    RequestBudget,
+    normalize_url,
+)
+from ace_discovery_core.policy import public_crawl_url
+from ace_discovery_core.profile import CandidateRecord, CategoryProfile, VerificationResult
+from ace_discovery_core.robots import RobotsCache
+
+logger = logging.getLogger("ace-hosts.discovery-core")
+
+
+@dataclass(frozen=True)
+class RunnerConfig:
+    state_path: Path
+    max_requests: int = 400
+    max_seconds: int = 600
+    max_depth: int = 2
+    max_pages_domain: int = 4
+    concurrency: int = 8
+    delay: float = 0.5
+    timeout: float = 6.0
+
+
+@dataclass(frozen=True)
+class _Inspected:
+    item: FrontierItem
+    title: str
+    verification: VerificationResult | None
+    links: tuple[str, ...]
+    error: str = ""
+    redirect_target: str | None = None
+
+
+class CategoryCrawler:
+    """Runs any CategoryProfile on top of the shared pinned-DNS engine."""
+
+    def __init__(
+        self,
+        profile: CategoryProfile,
+        config: RunnerConfig,
+        *,
+        fetch: Callable[..., PageResponse] | None = None,
+        skip_hosts: Collection[str] = (),
+    ) -> None:
+        self.profile: CategoryProfile = profile
+        self.config: RunnerConfig = config
+        self.frontier: CategoryFrontier = CategoryFrontier(config.state_path, category=profile.category)
+        self.frontier.register_skip_hosts(skip_hosts)
+        self.budget: RequestBudget = RequestBudget(config.max_requests, config.max_seconds)
+        if fetch is None:
+            client = PinnedHttpClient()
+            self._http_client: PinnedHttpClient | None = client
+            self.fetch: Callable[..., PageResponse] = client.get
+        else:
+            self._http_client = None
+            self.fetch = fetch
+        self._host_lock: threading.Lock = threading.Lock()
+        self._last_host: dict[str, float] = {}
+        self._host_delay: dict[str, float] = {}
+        self.robots: RobotsCache = RobotsCache(
+            default_delay=config.delay,
+            max_seconds=config.max_seconds,
+            on_delay=self._set_host_delay,
+        )
+        self.outcomes: Counter[str] = Counter()
+        self._verified_homepages: set[str] = set()
+        self.started: float = time.monotonic()
+
+    def _set_host_delay(self, host: str, delay: float) -> None:
+        with self._host_lock:
+            self._host_delay[host] = delay
+
+    def close(self) -> None:
+        if self._http_client is not None:
+            self._http_client.close()
+        self.frontier.close()
+
+    def seed(
+        self,
+        *,
+        hosts: Iterable[str] = (),
+        directories: tuple[str, ...] = (),
+        with_public_indexes: bool = True,
+    ) -> None:
+        for url in ((self.profile.public_indexes if with_public_indexes else ()) + directories):
+            self.frontier.add(url, depth=0, source="public-index", kind="directory", priority=100)
+        for raw_host in hosts:
+            host = normalize_hostname(raw_host)
+            if host and safe_hostname(host) and not self.frontier.is_skipped(host):
+                self.frontier.add(f"https://{host}/", depth=0, source="seed", priority=60)
+
+    def _request(self, url: str, *, max_bytes: int = MAX_HTML) -> PageResponse:
+        parsed = urlsplit(url)
+        host = parsed.hostname or ""
+        is_robots = parsed.path == "/robots.txt"
+        timeout = min(self.config.timeout, 4.0) if is_robots else self.config.timeout
+        with self._host_lock:
+            now = time.monotonic()
+            due = self._last_host.get(host, 0.0)
+            pause = max(0.0, due - now)
+            self._last_host[host] = max(due, now) + self._host_delay.get(host, self.config.delay)
+        if pause:
+            time.sleep(pause)
+        return self.fetch(url, self.budget, timeout=timeout, max_bytes=max_bytes)
+
+    def _inspect(self, item: FrontierItem) -> _Inspected:
+        host = item.host
+        if not self.robots.allowed(item.url, self._request):
+            reason = (
+                "sensitive-url" if not public_crawl_url(item.url)
+                else "budget-exhausted" if not self.budget.remaining()
+                else self.robots.failures.get(host, "robots denied or unavailable")
+            )
+            return _Inspected(item, "", None, (), reason, self.robots.redirects.get(host))
+        try:
+            current_url = item.url
+            response = self._request(current_url)
+            seen = {current_url}
+            for _ in range(3):
+                if response.status not in (301, 302, 307, 308):
+                    break
+                target = normalize_url(urljoin(current_url, response.location)) if response.location else None
+                if not target or not public_crawl_url(target):
+                    return _Inspected(item, "", None, (), "unsafe-redirect")
+                target_host = urlsplit(target).hostname
+                if target_host != host:
+                    if not target_host or not safe_hostname(target_host):
+                        return _Inspected(item, "", None, (), "unsafe-redirect")
+                    return _Inspected(
+                        item, "", None, (), "redirect-other-host", f"https://{target_host}/"
+                    )
+                if target in seen:
+                    return _Inspected(item, "", None, (), "redirect-loop")
+                if not self.robots.allowed(target, self._request):
+                    return _Inspected(item, "", None, (), "redirect-robots-denied")
+                seen.add(target)
+                current_url = target
+                response = self._request(current_url)
+            if response.status in (301, 302, 307, 308):
+                return _Inspected(item, "", None, (), "redirect-limit")
+            if response.status in (401, 403, 429):
+                return _Inspected(item, "", None, (), "access denied")
+            if response.status != 200:
+                return _Inspected(item, "", None, (), f"http-{response.status}")
+            if "html" not in response.content_type.lower():
+                return _Inspected(item, "", None, (), "not HTML")
+            parsed = parse_html(response.body.decode("utf-8", "replace"))
+            is_homepage = item.url == f"https://{host}/"
+            verification: VerificationResult | None = None
+            if item.kind != "directory":
+                if is_homepage:
+                    verification = self.profile.verifier.verify_homepage(parsed, current_url)
+                else:
+                    hp_ok = host in self._verified_homepages or self.frontier.homepage_verified(host)
+                    verification = self.profile.verifier.verify_content_page(
+                        parsed, current_url, homepage_verified=hp_ok
+                    )
+            links = rank_profile_links(
+                parsed,
+                current_url,
+                is_topical_text=self.profile.topical_pattern,
+                is_content_path=self.profile.content_path_pattern,
+                allow_generic_external=item.kind == "directory",
+            )
+            title = verification.title if verification and verification.title else parsed.title
+            return _Inspected(item, title, verification, links)
+        except (OSError, ValueError, RuntimeError, http.client.HTTPException, ssl.SSLError) as error:
+            reason = "budget-exhausted" if not self.budget.remaining() else type(error).__name__
+            return _Inspected(item, "", None, (), reason)
+
+    def _record(self, data: _Inspected) -> None:
+        item = data.item
+        host = item.host
+        if data.error:
+            if data.redirect_target and item.depth < self.config.max_depth:
+                self.frontier.add(
+                    data.redirect_target,
+                    depth=item.depth + 1,
+                    source=f"redirect:{host}",
+                    priority=70,
+                )
+            if data.error != "budget-exhausted":
+                self.frontier.clear_evidence(host, item.url)
+            self.outcomes[data.error] += 1
+            self.frontier.complete(item, data.error)
+            return
+        is_homepage = item.url == f"https://{host}/"
+        verification = data.verification
+        if item.kind != "directory" and verification is not None:
+            if verification.verified:
+                kind = "homepage" if is_homepage else "content"
+                if is_homepage:
+                    self._verified_homepages.add(host)
+                self.frontier.record_evidence(
+                    host=host,
+                    url=item.url,
+                    kind=kind,
+                    title=verification.title or data.title,
+                    reason=verification.reason,
+                    signals=verification.positive_signals,
+                )
+                self.outcomes[f"{kind}_verified"] += 1
+            else:
+                self.frontier.clear_evidence(host, item.url)
+                if is_homepage:
+                    self._verified_homepages.discard(host)
+                self.outcomes["unverified"] += 1
+        else:
+            self.outcomes["directory_checked"] += 1
+        if item.depth < self.config.max_depth and (
+            item.kind == "directory" or (verification is not None and verification.verified)
+        ):
+            for url in data.links:
+                target_host = urlsplit(url).hostname
+                if not target_host:
+                    continue
+                if target_host == host:
+                    self.frontier.add(url, depth=item.depth + 1, source=f"internal:{host}", priority=75)
+                else:
+                    self.frontier.add(
+                        f"https://{target_host}/",
+                        depth=item.depth + 1,
+                        source=f"outbound:{host}",
+                        priority=50,
+                    )
+        self.frontier.complete(item)
+
+    def run(self) -> tuple[list[CandidateRecord], dict[str, object]]:
+        with ThreadPoolExecutor(max_workers=self.config.concurrency) as workers:
+            pending: dict[Future[_Inspected], str] = {}
+            exhausted = False
+            while pending or (not exhausted and self.budget.remaining()):
+                while (
+                    not exhausted
+                    and self.budget.remaining()
+                    and len(pending) < self.config.concurrency
+                ):
+                    slots = self.config.concurrency - len(pending)
+                    batch = self.frontier.claim(
+                        slots,
+                        self.config.max_pages_domain,
+                        active_hosts=set(pending.values()),
+                    )
+                    if not batch:
+                        exhausted = True
+                        break
+                    for item in batch:
+                        pending[workers.submit(self._inspect, item)] = item.host
+                if not pending:
+                    break
+                done, _ = wait(pending, return_when=FIRST_COMPLETED)
+                for future in done:
+                    pending.pop(future)
+                    self._record(future.result())
+                    if self.budget.remaining():
+                        exhausted = False
+        candidates = self.frontier.candidates()
+        stats: dict[str, object] = {
+            "category": self.profile.category,
+            "requests": self.budget.requests,
+            "duration_seconds": round(time.monotonic() - self.started, 2),
+            "outcomes": dict(sorted(self.outcomes.items())),
+            "candidates": len(candidates),
+            "review_eligible": sum(item.review_eligible for item in candidates),
+        }
+        return candidates, stats
+
+
+def propose_category_seeds(
+    candidates: Iterable[CandidateRecord],
+    *,
+    seed_file: Path,
+    excluded_files: Iterable[Path] = (),
+    pr_body_path: Path | None = None,
+    category: str,
+) -> list[str]:
+    """Append newly review-eligible hosts into a category seed file for PR review."""
+    existing: set[str] = set(iter_domains(seed_file)) if seed_file.is_file() else set()
+    excluded: set[str] = set()
+    for path in excluded_files:
+        if path.is_file():
+            excluded.update(iter_domains(path))
+    proposed = sorted({
+        record.hostname
+        for record in candidates
+        if record.review_eligible
+        and safe_hostname(record.hostname)
+        and record.hostname not in existing
+        and record.hostname not in excluded
+    })
+    if proposed:
+        atomic_write_lines(seed_file, sorted(existing | set(proposed)))
+    if pr_body_path is not None:
+        lines = [
+            f"## {category} discovery review",
+            "",
+            f"New review-eligible hosts proposed: **{len(proposed)}**",
+            "",
+            "Human review is required before merging.",
+        ]
+        atomic_write_lines(pr_body_path, lines)
+    return proposed
