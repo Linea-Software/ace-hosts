@@ -37,30 +37,35 @@ _NOVELS = frozenset({"light-novel", "webnovel"})
 _SUPPORTED = CONTENT_TYPES
 
 _CHAPTER = re.compile(
-    r"(?<![a-z])(?:chapters?|episodes?|eps?[-_.\s]?\d+|cap[ií]tulos?|"
-    r"epis[oó]dios?|chapitres?|kapitel|folgen?|capitoli?|episodi|"
-    r"b[oö]l[uü]m|g[lł]ava|глава|серия|эпизод|ova[-_.\s]?\d+|"
-    r"第\s*\d+\s*[話话章回]|第.{1,12}(?:話|话|章|回)|\d+\s*화|"
-    r"ตอนที่\s*\d+|ตอน\s*\d+|t[aậ]p\s*\d+|الحلقة|章节|章節)(?![a-z])",
+    r"(?<![a-z])(?:chapters?|chap\.?\s*\d+|ch\.?\s*\d+|episodes?|eps?[-_.\s]?\d+|"
+    r"cap[ií]tulos?|epis[oó]dios?|chapitres?|kapitel|folgen?|capitol[oi]|episodio|episodi|"
+    r"b[oö]l[uü]m|g[lł]ava|глава|серия|эпизод|розділ|rozdzia[lł]|kapitola|"
+    r"bab\s*\d+|bagian\s*\d+|ch[uươ]{1,2}ng\s*\d+|ova[-_.\s]?\d+|"
+    r"prologue|epilogue|番外|プロローグ|エピローグ|"
+    r"第\s*\d+\s*[話话章回]|第.{1,12}(?:話|话|章|回)|제?\s*\d+\s*[화장편]|"
+    r"ตอนที่\s*\d+|ตอน\s*\d+|t[aậ]p\s*\d+|الحلقة|الفصل|章节|章節)(?![a-z])",
     re.I,
 )
 _SERIES = re.compile(
     r"(?<![a-z])(?:series|serie|série|season|seasons|episodes?|episodi|"
-    r"chapters?|cap[ií]tulos?|chapitres?|目录|目錄|목록|"
-    r"作品|連載|연재|章节|章節|全集)(?![a-z])",
+    r"chapters?|cap[ií]tulos?|chapitres?|kapitel|b[oö]l[uü]m|глава|"
+    r"ch[uươ]{1,2}ng\s*\d+|bab\s*\d+|volume\s*\d+|vol\.\s*\d+|"
+    r"chapter\s+list|episode\s+list|all\s+chapters|目录|目錄|목록|"
+    r"作品|連載|연재|章节|章節|全集|ตอนที่|الفصل)(?![a-z])",
     re.I,
 )
 _NOVEL_CHAPTER = re.compile(
-    r"(?<![a-z])(?:novels?|romanzo|romance|小説|小说|小說|소설|"
-    r"นิยาย|truy[eệ]n|глава)(?![a-z])",
+    r"(?<![a-z])(?:novels?|novela|romanzo|romance|ranobe|小説|小说|小說|"
+    r"轻小说|輕小說|ラノベ|소설|노벨|นิยาย|truy[eệ]n|tiểu thuyết|"
+    r"глава|ранобэ|رواية)(?![a-z])",
     re.I,
 )
 _READER = re.compile(
-    r"(?<![a-z])(?:manga[-_\s]?reader|comic[-_\s]?reader|"
-    r"chapter[-_\s]?(?:reader|images|pages|content)|"
-    r"reader[-_\s]?(?:images|pages|container)|reading[-_\s]?area|"
-    r"webtoon[-_\s]?reader|novel[-_\s]?(?:body|content)|"
-    r"page[-_\s]?(?:image|img)|reading-content)(?![a-z])",
+    r"(?<![a-z])(?:manga[-_\s]?(?:reader|viewer)|comic[-_\s]?(?:reader|viewer)|"
+    r"chapter[-_\s]?(?:reader|viewer|view|images|pages|content)|"
+    r"reader[-_\s]?(?:images|pages|container|area|content|wrap(?:per)?)|"
+    r"reading[-_\s]?area|webtoon[-_\s]?(?:reader|viewer)|"
+    r"novel[-_\s]?(?:body|content)|page[-_\s]?(?:image|img)|reading-content)(?![a-z])",
     re.I,
 )
 _PLAYER = re.compile(
@@ -71,8 +76,8 @@ _PLAYER = re.compile(
     re.I,
 )
 _NOVEL_BODY = re.compile(
-    r"(?:novel|chapter|reading|story)[-_\s]?(?:body|content|text)|"
-    r"(?:entry-content|reading-area)",
+    r"(?:novel|chapter|reading|story|book)[-_\s]?(?:body|content|text|prose)|"
+    r"(?:entry-content|reading-area|chapter-inner)",
     re.I,
 )
 _PAGE_IMAGE = re.compile(
@@ -83,11 +88,19 @@ _IMAGE_URL_HINT = re.compile(
     r"\.(?:avif|webp|jpe?g|png)(?:[?#]|$)",
     re.I,
 )
-_HYDRATED_PAGE_KEYS = frozenset({"pages", "images", "chapterimages", "pageurls", "chapterpages"})
+_HYDRATED_PAGE_KEYS = frozenset({
+    "pages", "images", "chapterimages", "pageurls", "chapterpages", "readerimages", "imglist",
+})
 _MAX_HYDRATED_JSON_CHARS = 96_000
 _ANIME_ROUTE_SEGMENTS = frozenset({
     "anime", "animes", "watch", "episode", "episodes", "ep", "stream",
     "ver", "guarda", "assistir", "regarder", "nonton", "izle", "ova", "ona",
+})
+_VISUAL_NOVEL_ROUTE_SEGMENTS = frozenset({
+    "manga", "mangas", "manhwa", "manhua", "webtoon", "webtoons",
+    "comic", "comics", "komik", "series", "title", "titles",
+    "novel", "novels", "webnovel", "light-novel", "story", "stories",
+    "book", "books", "obra", "serie", "werk",
 })
 
 _NON_CONTENT_SEGMENTS = NON_CONTENT_SEGMENTS
@@ -172,7 +185,8 @@ def _hydrated_reader_images(value: object) -> int:
         if isinstance(current, dict):
             obj = cast(dict[str, object], current)
             for key, child in obj.items():
-                if key.casefold() in _HYDRATED_PAGE_KEYS and isinstance(child, list):
+                normalized_key = key.casefold().replace("_", "").replace("-", "")
+                if normalized_key in _HYDRATED_PAGE_KEYS and isinstance(child, list):
                     for item in cast(list[object], child)[:MAX_IMAGES]:
                         candidate = ""
                         if isinstance(item, str):
@@ -257,7 +271,7 @@ class _ContentParser:
             except (ValueError, TypeError, RecursionError):
                 continue
 
-        next_data = soup.find("script", id="__NEXT_DATA__")
+        next_data = soup.find("script", id="__NEXT_DATA__") or soup.find("script", id="__NUXT_DATA__")
         if next_data is not None:
             raw_next = next_data.get_text()[:_MAX_HYDRATED_JSON_CHARS]
             try:
@@ -410,12 +424,16 @@ def verify_content_page(
     # Structural novel container + substantial longform chapter prose can verify
     # a chapter page even when a multi-format site only tags anime/manga globally.
     heading_and_path = " ".join((title, *parser.headings, unquote(parsed_url.path)))
-    if (
+    has_novel_prose_structure = (
         parser.novel_container
-        and parser.novel_paragraphs >= 3
-        and parser.novel_chars >= 400
-        and (_CHAPTER.search(heading_and_path) or _NOVEL_CHAPTER.search(heading_and_path))
-    ):
+        and (
+            (parser.novel_paragraphs >= 3 and parser.novel_chars >= 400
+             and (_CHAPTER.search(heading_and_path) or _NOVEL_CHAPTER.search(heading_and_path)))
+            or (parser.novel_paragraphs >= 2 and parser.novel_chars >= 280
+                and bool(_CHAPTER.search(heading_and_path)) and bool(parser.link_targets))
+        )
+    )
+    if has_novel_prose_structure:
         categories.add("webnovel")
     positives: set[str] = set()
     negatives: set[str] = set()
@@ -474,6 +492,9 @@ def verify_content_page(
     novel_context = bool(_NOVEL_CHAPTER.search(heading_text + " " + path_text))
     series_context = bool(_SERIES.search(heading_text + " " + path_text))
     anime_route = bool(first and first[0] in _ANIME_ROUTE_SEGMENTS and len(first) >= 2)
+    visual_novel_route = bool(
+        first and first[0] in _VISUAL_NOVEL_ROUTE_SEGMENTS and len(first) >= 2
+    )
     count_links = len(parser.link_targets)
     content_code = ""
     if categories & _VISUAL and (
@@ -487,11 +508,13 @@ def verify_content_page(
     ):
         content_code = "verified_episode"
     elif categories & _NOVELS and parser.novel_paragraphs >= 2 and parser.novel_chars >= 140 and (
-        chapter_context or novel_context or parser.novel_container or "chapter" in types
+        chapter_context or novel_context or (parser.novel_container and count_links >= 1)
+        or "chapter" in types
     ):
         content_code = "verified_novel_chapter"
     elif (categories & (_VISUAL | _NOVELS)) and (
-        (count_links >= 2 and (series_context or comic_schema or series_schema))
+        (count_links >= 2 and (series_context or chapter_context or comic_schema or series_schema))
+        or (count_links >= 3 and visual_novel_route)
         or (count_links >= 1 and series_schema and series_context)
     ):
         content_code = "verified_series_chapters"

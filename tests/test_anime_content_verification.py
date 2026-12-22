@@ -420,3 +420,124 @@ def test_oversized_html_remains_bounded_and_deterministic() -> None:
     first = verify_content_page(html, "https://reader.example.org/x/1")
     assert first == verify_content_page(html, "https://reader.example.org/x/1")
     assert first.verified
+
+
+@pytest.mark.parametrize(("title", "url", "body", "head", "categories", "code"), [
+    (
+        "Chương 12: Ngọn Gió Mới",
+        "https://novel.example.org/truyen/gio-moi/12",
+        '<div class="novel-content"><p>' + _LONG_TEXT + '</p><p>' + _LONG_TEXT
+        + '</p><p>' + _LONG_TEXT + '</p></div>',
+        "",
+        (),
+        "verified_novel_chapter",
+    ),
+    (
+        "الفصل 7: الرحلة",
+        "https://novel.example.org/story/rihla/7",
+        '<div class="chapter-body"><p>' + _LONG_TEXT + '</p><p>' + _LONG_TEXT
+        + '</p><a href="/story/rihla/8">الفصل 8</a></div>',
+        "",
+        (),
+        "verified_novel_chapter",
+    ),
+    (
+        "Starbound — Ch. 44",
+        "https://site.example.org/read/starbound/44",
+        '<div class="chapter-prose"><p>' + _LONG_TEXT + '</p><p>' + _LONG_TEXT
+        + '</p><a href="/read/starbound/45">Next Chapter 45</a></div>',
+        "",
+        ("manga",),
+        "verified_novel_chapter",
+    ),
+    (
+        "Moonlit Blade",
+        "https://reader.example.org/komik/moonlit-blade",
+        _chapter_links("Bab 1", "Bab 2", "Bab 3"),
+        "",
+        ("manga",),
+        "verified_series_chapters",
+    ),
+    (
+        "Skyward Webtoon",
+        "https://spa.example.org/webtoon/skyward/ep-9",
+        '<div class="webtoon-viewer"></div>',
+        '<script id="__NUXT_DATA__" type="application/json">'
+        '{"chapter_images":["https://cdn.example.net/01.webp","https://cdn.example.net/02.webp"]}'
+        "</script>",
+        (),
+        "verified_reader",
+    ),
+    (
+        "Shadow Guild - 제5장",
+        "https://reader.example.org/series/shadow-guild/5",
+        '<div class="chapter-viewer"><img src="/p1.avif"><img src="/p2.avif"></div>',
+        "",
+        ("manhwa",),
+        "verified_reader",
+    ),
+])
+def test_refined_multilingual_novel_series_and_spa_reader_signals(
+    title: str,
+    url: str,
+    body: str,
+    head: str,
+    categories: tuple[str, ...],
+    code: str,
+) -> None:
+    result = verify_content_page(_page(title, body, head=head), url, homepage_categories=categories)
+    assert result.verified
+    assert result.codes == (code,)
+
+
+@pytest.mark.parametrize(("title", "url", "body", "head", "categories"), [
+    (
+        "Editorial Thoughts on Storytelling",
+        "https://blog.example.org/essay/storytelling",
+        '<div class="entry-content"><p>' + _LONG_TEXT + '</p><p>' + _LONG_TEXT
+        + '</p><p>' + _LONG_TEXT + '</p></div>',
+        "",
+        ("webnovel",),
+    ),
+    (
+        "Anime Review: Chapter 12 Breakdown",
+        "https://novel.example.org/truyen/gio-moi/12",
+        '<div class="novel-content"><p>' + _LONG_TEXT + '</p><p>' + _LONG_TEXT
+        + '</p><p>' + _LONG_TEXT + '</p><a href="/truyen/gio-moi/13">Chapter 13</a></div>',
+        '<script type="application/ld+json">{"@type":"NewsArticle"}</script>',
+        ("webnovel",),
+    ),
+    (
+        "Buy Manga Volume 1",
+        "https://shop.example.org/shop/manga/vol-1",
+        _chapter_links("Chapter 1", "Chapter 2", "Chapter 3") + "<p>Add to cart</p>",
+        '<script type="application/ld+json">{"@type":"Product"}</script>',
+        ("manga",),
+    ),
+    (
+        "Tag: Moonlit Blade",
+        "https://reader.example.org/tag/moonlit-blade",
+        _chapter_links("Bab 1", "Bab 2", "Bab 3"),
+        "",
+        ("manga",),
+    ),
+    (
+        "404 Not Found - Skyward Webtoon",
+        "https://spa.example.org/webtoon/skyward/ep-9",
+        '<div class="webtoon-viewer"></div>',
+        '<script id="__NUXT_DATA__" type="application/json">'
+        '{"chapter_images":["https://cdn.example.net/01.webp","https://cdn.example.net/02.webp"]}'
+        "</script>",
+        ("webtoon",),
+    ),
+])
+def test_refined_signals_never_bypass_vetoes_or_generic_prose(
+    title: str,
+    url: str,
+    body: str,
+    head: str,
+    categories: tuple[str, ...],
+) -> None:
+    result = verify_content_page(_page(title, body, head=head), url, homepage_categories=categories)
+    assert not result.verified
+    assert result.negative_signals
