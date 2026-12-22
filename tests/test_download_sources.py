@@ -282,3 +282,89 @@ def test_all_categories_fails_when_one_category_has_no_success(
         )
         == 1
     )
+
+
+def test_adguard_services_downloaded_once_across_categories(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import json
+
+    from scripts import adguard_services
+
+    payload = json.dumps(
+        {
+            "blocked_services": [
+                {
+                    "id": "svc-game",
+                    "group": "gaming",
+                    "rules": ["||game.example.org^"],
+                },
+                {
+                    "id": "svc-social",
+                    "group": "social_network",
+                    "rules": ["||social.example.org^"],
+                },
+            ]
+        }
+    ).encode("utf-8")
+    calls = 0
+
+    class JsonResponse:
+        headers: dict[str, str] = {"Content-Length": str(len(payload))}
+
+        def __enter__(self) -> "JsonResponse":
+            return self
+
+        def __exit__(self, _t: object, _v: object, _tb: object) -> None:
+            return None
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def iter_content(self, chunk_size: int) -> Iterator[bytes]:
+            del chunk_size
+            yield payload
+
+    def fake_session_get(self: requests.Session, *args: object, **kwargs: object) -> JsonResponse:
+        nonlocal calls
+        del self, args, kwargs
+        calls += 1
+        return JsonResponse()
+
+    monkeypatch.setattr(requests.Session, "get", fake_session_get)
+    monkeypatch.setattr(source_catalog, "category_names", lambda: ("gaming", "social"))
+    monkeypatch.setattr(
+        source_catalog,
+        "CATEGORY_SOURCES",
+        {
+            "gaming": (
+                source_catalog.Source(
+                    "adguard-services.txt",
+                    adguard_services.ADGUARD_SERVICES_URL,
+                    "GPL-3.0",
+                    adguard_services.ADGUARD_HOMEPAGE,
+                    kind="adguard-services",
+                ),
+            ),
+            "social": (
+                source_catalog.Source(
+                    "adguard-services.txt",
+                    adguard_services.ADGUARD_SERVICES_URL,
+                    "GPL-3.0",
+                    adguard_services.ADGUARD_HOMEPAGE,
+                    kind="adguard-services",
+                ),
+            ),
+        },
+    )
+
+    assert (
+        download_sources.main(
+            ["--all-categories", "--output-dir", str(tmp_path), "--no-rate-limit"]
+        )
+        == 0
+    )
+    assert calls == 1
+    assert "game.example.org" in (tmp_path / "gaming" / "adguard-services.txt").read_text(encoding="utf-8")
+    assert "social.example.org" in (tmp_path / "social" / "adguard-services.txt").read_text(encoding="utf-8")

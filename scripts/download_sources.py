@@ -11,11 +11,14 @@ import argparse
 import logging
 import os
 import re
+import shutil
 import sys
 import tempfile
 import time
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
-from collections.abc import Callable
 
 import requests
 from tqdm import tqdm
@@ -31,6 +34,33 @@ logger = logging.getLogger("ace-hosts.download")
 # had one default source map, which is now the adult category.
 DEFAULT_SOURCES: dict[str, str] = source_catalog.sources_for_category(source_catalog.DEFAULT_CATEGORY)
 CHUNK_SIZE = 64 * 1024
+
+_active_session: ContextVar[requests.Session | None] = ContextVar(
+    "_active_session", default=None
+)
+_active_raw_cache: ContextVar[dict[str, Path] | None] = ContextVar(
+    "_active_raw_cache", default=None
+)
+_active_cache_dir: ContextVar[Path | None] = ContextVar(
+    "_active_cache_dir", default=None
+)
+
+
+@contextmanager
+def _download_context() -> Generator[None, None, None]:
+    """Share one HTTP session and raw-source cache across a multi-category run."""
+    with requests.Session() as session, tempfile.TemporaryDirectory(
+        prefix="ace-hosts-raw-"
+    ) as cache_dir:
+        session_token = _active_session.set(session)
+        cache_token = _active_raw_cache.set({})
+        dir_token = _active_cache_dir.set(Path(cache_dir))
+        try:
+            yield
+        finally:
+            _active_session.reset(session_token)
+            _active_raw_cache.reset(cache_token)
+            _active_cache_dir.reset(dir_token)
 
 
 def parse_sources(raw: str, defaults: dict[str, str] | None = None) -> dict[str, str]:
@@ -95,6 +125,9 @@ def download_source(
     backoff: float,
     user_agent: str,
     postprocess: Callable[[Path], None] | None = None,
+    *,
+    session: requests.Session | None = None,
+    cache_raw: bool = False,
 ) -> int | None:
     """Download one source atomically into *dest_dir*; return bytes or None.
 
@@ -106,6 +139,31 @@ def download_source(
     dest = download_path(name, url, dest_dir)
     dest.unlink(missing_ok=True)
 
+    raw_cache = _active_raw_cache.get() if cache_raw else None
+    cache_dir = _active_cache_dir.get() if cache_raw else None
+    if raw_cache is not None and url in raw_cache:
+        cached = raw_cache[url]
+        fd, tmp_name = tempfile.mkstemp(prefix=dest.name + ".", suffix=".tmp", dir=str(dest_dir))
+        os.close(fd)
+        try:
+            shutil.copyfile(cached, tmp_name)
+            if postprocess is not None:
+                postprocess(Path(tmp_name))
+            size = Path(tmp_name).stat().st_size
+            if size == 0:
+                raise ValueError("empty normalized output")
+            os.replace(tmp_name, dest)
+            return size
+        except (OSError, ValueError) as exc:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            logger.error("%s: failed processing cached %s: %s", name, url, exc)
+            return None
+
+    active_session = session if session is not None else _active_session.get()
+    getter = active_session.get if active_session is not None else requests.get
     headers = {"User-Agent": user_agent}
     last_error: Exception | None = None
     attempts = 0
@@ -113,7 +171,7 @@ def download_source(
         attempts = attempt + 1
         fd, tmp_name = tempfile.mkstemp(prefix=dest.name + ".", suffix=".tmp", dir=str(dest_dir))
         try:
-            with requests.get(url, stream=True, timeout=timeout, headers=headers) as response:
+            with getter(url, stream=True, timeout=timeout, headers=headers) as response:
                 response.raise_for_status()
                 total = int(response.headers.get("Content-Length") or 0)
                 with tqdm(
@@ -129,6 +187,10 @@ def download_source(
                             continue
                         handle.write(chunk)
                         progress.update(len(chunk))
+            if raw_cache is not None and cache_dir is not None and url not in raw_cache:
+                raw_copy = cache_dir / f"raw-{len(raw_cache)}.bin"
+                shutil.copyfile(tmp_name, raw_copy)
+                raw_cache[url] = raw_copy
             if postprocess is not None:
                 postprocess(Path(tmp_name))
             size = Path(tmp_name).stat().st_size
@@ -187,8 +249,10 @@ def _download_category(
     for index, (name, url) in enumerate(source_items):
         builtin = builtins.get(name)
         postprocess: Callable[[Path], None] | None = None
+        cache_raw = False
         if builtin is not None and builtin.url == url and builtin.kind == "adguard-services":
             postprocess = lambda path, cat=category: adguard_services.normalize_registry_file(path, cat)
+            cache_raw = True
         size = download_source(
             name,
             url,
@@ -198,6 +262,7 @@ def _download_category(
             backoff=float(config["RETRY_BACKOFF"]),
             user_agent=config["USER_AGENT"],
             postprocess=postprocess,
+            cache_raw=cache_raw,
         )
         if size is None:
             failed_count += 1
@@ -273,29 +338,30 @@ def main(argv: list[str] | None = None) -> int:
     delay = 0.0 if args.no_rate_limit else float(config["RATE_LIMIT_DELAY"])
     total_ok = 0
     failed_categories: list[str] = []
-    for category in categories:
-        defaults = source_catalog.sources_for_category(category)
-        try:
-            category_sources = parse_sources(custom_sources, defaults)
-        except ValueError as error:
-            parser.error(str(error))
-        if not category_sources:
-            logger.error("%s: no sources configured", category)
-            failed_categories.append(category)
-            continue
-        ok_count, _, _ = _download_category(
-            category,
-            category_sources,
-            base_dest_dir,
-            config,
-            dry_run=args.dry_run,
-            delay=delay,
-        )
-        if args.dry_run:
-            continue
-        total_ok += ok_count
-        if ok_count == 0:
-            failed_categories.append(category)
+    with _download_context():
+        for category in categories:
+            defaults = source_catalog.sources_for_category(category)
+            try:
+                category_sources = parse_sources(custom_sources, defaults)
+            except ValueError as error:
+                parser.error(str(error))
+            if not category_sources:
+                logger.error("%s: no sources configured", category)
+                failed_categories.append(category)
+                continue
+            ok_count, _, _ = _download_category(
+                category,
+                category_sources,
+                base_dest_dir,
+                config,
+                dry_run=args.dry_run,
+                delay=delay,
+            )
+            if args.dry_run:
+                continue
+            total_ok += ok_count
+            if ok_count == 0:
+                failed_categories.append(category)
 
     if args.dry_run:
         return 0
