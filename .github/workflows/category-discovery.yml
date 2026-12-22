@@ -1,0 +1,90 @@
+name: Category discovery (manual review PR)
+
+on:
+  workflow_dispatch:
+    inputs:
+      category:
+        description: "Category crawler to run"
+        type: choice
+        options:
+          - streaming
+          - ai-tools
+          - gambling
+        required: true
+      crawl_requests:
+        description: "Maximum HTTP requests (1-10000)"
+        type: number
+        default: 2000
+      crawl_seconds:
+        description: "Maximum crawl runtime in seconds (1-7200)"
+        type: number
+        default: 1800
+      crawl_depth:
+        description: "Maximum discovery depth (0-5)"
+        type: number
+        default: 2
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: category-discovery-${{ inputs.category }}
+  cancel-in-progress: false
+
+jobs:
+  discover:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+      - run: uv sync --locked
+      - name: Restore crawler state
+        uses: actions/cache/restore@v6
+        with:
+          path: downloads/${{ inputs.category }}-discovery/crawl-state.sqlite*
+          key: ${{ runner.os }}-${{ inputs.category }}-crawl-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            ${{ runner.os }}-${{ inputs.category }}-crawl-
+      - name: Download baseline category sources
+        run: uv run python scripts/download_sources.py --category "${{ inputs.category }}"
+      - name: Build baseline hosts file
+        run: uv run python scripts/merge_hosts.py --category "${{ inputs.category }}" --no-progress
+      - name: Run category discovery crawler
+        run: |
+          uv run ace-category-discover \
+            --category "${{ inputs.category }}" \
+            --requests "${{ inputs.crawl_requests }}" \
+            --seconds "${{ inputs.crawl_seconds }}" \
+            --depth "${{ inputs.crawl_depth }}" \
+            --workers 12 \
+            --propose
+      - name: Save crawler state
+        if: always()
+        uses: actions/cache/save@v6
+        with:
+          path: downloads/${{ inputs.category }}-discovery/crawl-state.sqlite*
+          key: ${{ runner.os }}-${{ inputs.category }}-crawl-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: Upload discovery summary
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ inputs.category }}-discovery-summary
+          path: |
+            downloads/${{ inputs.category }}-discovery/candidates.jsonl
+            downloads/${{ inputs.category }}-discovery/summary.json
+          if-no-files-found: warn
+          retention-days: 30
+      - name: Open or update review PR
+        if: hashFiles(format('seeds/{0}.txt', inputs.category)) != ''
+        uses: peter-evans/create-pull-request@v8
+        with:
+          token: ${{ secrets.ANIME_DISCOVERY_PR_TOKEN || github.token }}
+          branch: automation/${{ inputs.category }}-discovery
+          base: main
+          delete-branch: true
+          add-paths: seeds/${{ inputs.category }}.txt
+          commit-message: "chore: propose ${{ inputs.category }} sites for review"
+          title: "Category Discovery (${{ inputs.category }}): new sites for review"
+          body-path: downloads/${{ inputs.category }}-discovery/pr-body.md
