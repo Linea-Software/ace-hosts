@@ -32,6 +32,9 @@ _DISCOVERY_SOURCE_CLASSES = (
     "catalog", "brave-search", "redirect", "outbound", "other",
 )
 
+_STALE_HOMEPAGE_RECHECK_SECONDS = 7 * 86400
+_PRIOR_HOMEPAGE_RECHECK_SECONDS = 86400
+
 # Permanent/dead-host failures use longer exponential backoff than transient
 # server errors so dead domains do not burn every semi-weekly crawl budget.
 _PERMANENT_ERRORS = frozenset({
@@ -74,6 +77,25 @@ def _retry_delay_seconds(error: str, attempts: int) -> float:
     if error in _PERMANENT_ERRORS:
         return 7 * 86400 * multiplier
     return 86400 * multiplier
+
+
+def _canonical_verified_pages(host: str, rows: list[tuple[str, str]]) -> tuple[int, int]:
+    """Count canonical verified internal pages and distinct titles (len >= 8)."""
+    pages: dict[str, set[str]] = {}
+    for origin, payload in rows:
+        parts = urlsplit(origin)
+        if parts.scheme != "https" or parts.hostname != host or parts.path == "/":
+            continue
+        canonical = f"https://{host}{parts.path}"
+        titles = pages.setdefault(canonical, set())
+        try:
+            raw_name = cast(dict[str, object], json.loads(payload)).get("name")
+            if isinstance(raw_name, str) and len(raw_name.strip()) >= 8:
+                titles.add(raw_name.strip().casefold())
+        except ValueError:
+            continue
+    distinct_titles = {min(titles) for titles in pages.values() if titles}
+    return len(pages), len(distinct_titles)
 
 
 class Frontier:
@@ -491,7 +513,13 @@ class Frontier:
                 ),
             )
 
-    def prioritize_homepage(self, host: str, *, now: float | None = None) -> bool:
+    def prioritize_homepage(
+        self,
+        host: str,
+        *,
+        now: float | None = None,
+        newest_evidence_at: float = 0.0,
+    ) -> bool:
         """Queue a missing homepage for content-backed human review."""
         if not safe_hostname(host) or host in self._skipped_hosts:
             return False
@@ -503,15 +531,31 @@ class Frontier:
         url = f"https://{host}/"
         checked = time.time() if now is None else now
         row = cast(
-            tuple[str, float] | None,
+            tuple[str, str, str, float, float] | None,
             self.conn.execute(
-                "SELECT status,next_check FROM frontier WHERE url=?", (url,),
+                "SELECT status,source,error,last_checked,next_check FROM frontier WHERE url=?",
+                (url,),
             ).fetchone(),
         )
         if row is not None:
-            status, next_check = row
-            if status == "inflight" or (status != "pending" and next_check > checked):
+            status, source, error, last_checked, next_check = row
+            if status == "inflight":
                 return False
+            if status != "pending" and next_check > checked:
+                stale_non_topical = (
+                    status == "done"
+                    and not error
+                    and (
+                        last_checked <= checked - _STALE_HOMEPAGE_RECHECK_SECONDS
+                        or (
+                            source != "verification-homepage"
+                            and newest_evidence_at > last_checked
+                            and last_checked <= checked - _PRIOR_HOMEPAGE_RECHECK_SECONDS
+                        )
+                    )
+                )
+                if not stale_non_topical:
+                    return False
             with self.conn:
                 self.conn.execute(
                     "UPDATE frontier SET status='pending',source='verification-homepage',"
@@ -521,22 +565,46 @@ class Frontier:
             return True
         return self.add(url, depth=0, source="verification-homepage", priority=95)
 
-    def prioritize_promising_homepages(self, *, limit: int = 128) -> int:
-        """Resume missing homepage checks for sites with two verified pages."""
+    def prioritize_promising_homepages(
+        self, *, limit: int = 128, now: float | None = None,
+    ) -> int:
+        """Resume missing homepage checks for sites with >=2 pages and distinct titles."""
         if limit <= 0:
             return 0
+        existing_homepages = {
+            host for (host,) in cast(
+                list[tuple[str]],
+                self.conn.execute(
+                    "SELECT DISTINCT host FROM evidence WHERE repository='site-homepage'"
+                ).fetchall(),
+            )
+        }
         hosts = cast(
-            list[tuple[str]],
+            list[tuple[str, int, float]],
             self.conn.execute(
-                "SELECT host FROM evidence WHERE repository='site-internal-page' "
+                "SELECT host, COUNT(DISTINCT origin) AS page_count, MAX(last_seen) "
+                "FROM evidence WHERE repository='site-internal-page' "
                 "AND field='verified-content-page' GROUP BY host "
-                "HAVING COUNT(DISTINCT origin)>=2 ORDER BY host LIMIT ?",
-                (limit * 4,),
+                "HAVING COUNT(DISTINCT origin)>=2 ORDER BY page_count DESC, host"
             ).fetchall(),
         )
         selected = 0
-        for (host,) in hosts:
-            if self.prioritize_homepage(host):
+        for host, _page_count, newest_seen in hosts:
+            if host in existing_homepages or host in self._skipped_hosts or not safe_hostname(host):
+                continue
+            page_rows = cast(
+                list[tuple[str, str]],
+                self.conn.execute(
+                    "SELECT origin, payload FROM evidence "
+                    "WHERE host=? AND repository='site-internal-page' "
+                    "AND field='verified-content-page'",
+                    (host,),
+                ).fetchall(),
+            )
+            page_count, title_count = _canonical_verified_pages(host, page_rows)
+            if page_count < 2 or title_count < 2:
+                continue
+            if self.prioritize_homepage(host, now=now, newest_evidence_at=newest_seen):
                 selected += 1
                 if selected >= limit:
                     break
@@ -578,21 +646,8 @@ class Frontier:
                 (host,),
             ).fetchall(),
         )
-        pages: dict[str, set[str]] = {}
-        for origin, payload in rows:
-            parts = urlsplit(origin)
-            if parts.scheme != "https" or parts.hostname != host or parts.path == "/":
-                continue
-            canonical = f"https://{host}{parts.path}"
-            titles = pages.setdefault(canonical, set())
-            try:
-                raw_name = cast(dict[str, object], json.loads(payload)).get("name")
-                if isinstance(raw_name, str) and len(raw_name.strip()) >= 8:
-                    titles.add(raw_name.strip().casefold())
-            except ValueError:
-                continue
-        distinct_titles = {min(titles) for titles in pages.values() if titles}
-        return len(pages) >= 2 and len(distinct_titles) >= 2
+        page_count, title_count = _canonical_verified_pages(host, rows)
+        return page_count >= 2 and title_count >= 2
 
     def defer_qualified_host_internal(self, host: str) -> int:
         """Defer pending internal/sitemap pages for an already-qualified host."""

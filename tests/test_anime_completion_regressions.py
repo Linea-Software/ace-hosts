@@ -222,3 +222,91 @@ def test_weak_forged_content_evidence_cannot_skip_homepage(tmp_path: Path) -> No
         tmp_path / "exclusions.txt", tmp_path / "pr.md",
     )
     assert selected == []
+
+
+def test_promising_homepages_ranked_by_pages_and_require_distinct_titles(
+    tmp_path: Path,
+) -> None:
+    frontier = Frontier(tmp_path / "ranking.sqlite")
+    try:
+        # Alphabetically early low-count hosts must not displace late high-count hosts.
+        for idx in range(2):
+            frontier.evidence(_content("a-low.example.org", idx))
+            frontier.evidence(_content("b-low.example.org", idx))
+        # High-count host with a single repeated title (like an editorial site) is skipped.
+        for idx in range(11):
+            frontier.evidence(Evidence(
+                "aa-single-title.example.org", "Repeated Editorial Title", "manga", (),
+                "site-internal-page", None, "web-lead", "verified-content-page",
+                origin=f"https://aa-single-title.example.org/post/{idx}",
+            ))
+        # Short titles (< 8 chars) do not satisfy distinct-title gating.
+        for idx in range(5):
+            frontier.evidence(Evidence(
+                "ab-short-title.example.org", f"Chap {idx}", "manga", (),
+                "site-internal-page", None, "web-lead", "verified-content-page",
+                origin=f"https://ab-short-title.example.org/ch/{idx}",
+            ))
+        # Late high-count hosts with distinct titles must be picked first.
+        for idx in range(12):
+            frontier.evidence(_content("z-top.example.org", idx))
+        for idx in range(8):
+            frontier.evidence(_content("y-second.example.org", idx))
+
+        assert frontier.prioritize_promising_homepages(limit=2) == 2
+        first = frontier.claim(1, max_pages_domain=1)
+        second = frontier.claim(1, max_pages_domain=1)
+        assert {first[0].url, second[0].url} == {
+            "https://z-top.example.org/",
+            "https://y-second.example.org/",
+        }
+        assert first[0].source == "verification-homepage"
+        assert second[0].source == "verification-homepage"
+    finally:
+        frontier.close()
+
+
+def test_stale_non_topical_homepage_requeued_while_backoffs_respected(
+    tmp_path: Path,
+) -> None:
+    import time
+
+    frontier = Frontier(tmp_path / "stale-home.sqlite")
+    now = time.time()
+    try:
+        stale = "stale-reader.example.org"
+        newer_evidence = "grown-reader.example.org"
+        denied = "denied-reader.example.org"
+        recent = "recent-reader.example.org"
+        for host in (stale, newer_evidence, denied, recent):
+            assert frontier.add(f"https://{host}/", depth=0, source="catalog")
+            frontier.evidence(_content(host, 1))
+            frontier.evidence(_content(host, 2))
+        # Mark homepages with distinct historical states.
+        frontier.conn.execute(
+            "UPDATE frontier SET status='done',error='',last_checked=?,next_check=? WHERE url=?",
+            (now - 8 * 86400, now + 22 * 86400, f"https://{stale}/"),
+        )
+        frontier.conn.execute(
+            "UPDATE frontier SET status='done',error='',last_checked=?,next_check=? WHERE url=?",
+            (now - 2 * 86400, now + 28 * 86400, f"https://{newer_evidence}/"),
+        )
+        frontier.conn.execute(
+            "UPDATE frontier SET status='failed',error='robots-access-denied',"
+            + "last_checked=?,next_check=? WHERE url=?",
+            (now - 8 * 86400, now + 22 * 86400, f"https://{denied}/"),
+        )
+        frontier.conn.execute(
+            "UPDATE frontier SET status='done',error='',last_checked=?,next_check=? WHERE url=?",
+            (now - 3600, now + 29 * 86400, f"https://{recent}/"),
+        )
+        frontier.conn.commit()
+
+        assert frontier.prioritize_promising_homepages(limit=10, now=now) == 2
+        claimed_urls = {p.url for p in frontier.claim(4, max_pages_domain=1)}
+        assert claimed_urls == {f"https://{stale}/", f"https://{newer_evidence}/"}
+        # Active robots-denied and recently checked homepages must not be re-queued.
+        assert frontier.prioritize_homepage(denied, now=now) is False
+        assert frontier.prioritize_homepage(recent, now=now) is False
+    finally:
+        frontier.close()
