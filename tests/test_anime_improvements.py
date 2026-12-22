@@ -305,7 +305,10 @@ def test_ranked_links_skips_non_content_routes_and_collapses_query_variants() ->
 def test_active_anime_catalogs_share_ecosystem_family_without_double_counting() -> None:
     by_name = {catalog.name: catalog for catalog in CATALOGS}
     assert by_name["yuzono-anime"].family == "aniyomi"
-    assert by_name["mangayomi-anime-m2k3a"].family == "mangayomi"
+    assert by_name["mangayomi"].family == "mangayomi"
+    assert by_name["mangayomi-novel"].family == "mangayomi"
+    assert by_name["mangayomi-anime-kashrtx"].family == "mangayomi"
+    assert by_name["mangayomi-anime-mallyd11"].family == "mangayomi"
     assert by_name["mangayomi-anime-swakshan"].family == "mangayomi"
 
     aniyomi_payload = [{"sources": [{"baseUrl": "https://animex.example.org", "name": "AnimeX", "lang": "en", "id": "1"}]}]
@@ -319,8 +322,13 @@ def test_active_anime_catalogs_share_ecosystem_family_without_double_counting() 
     assert approved == set()
 
     mangayomi_payload = [{"baseUrl": "https://animey.example.org", "name": "AnimeY", "lang": "en", "id": 7}]
-    m_records = parse_catalog(mangayomi_payload, by_name["mangayomi-anime-m2k3a"])
+    m_records = parse_catalog(mangayomi_payload, by_name["mangayomi-anime-kashrtx"])
+    m_alt_records = parse_catalog(mangayomi_payload, by_name["mangayomi-anime-mallyd11"])
     assert m_records[0].category == "anime"
+    assert m_alt_records[0].category == "anime"
+    m_ledger, m_approved = classify(m_records + m_alt_records, set(), set(), set(), set())
+    assert m_ledger[0]["independent_families"] == 1
+    assert m_approved == set()
 
 
 def test_topical_hostname_hint_rejects_known_false_substrings() -> None:

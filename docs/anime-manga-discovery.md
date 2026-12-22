@@ -26,8 +26,8 @@ They do not collect arbitrary URLs from extension source code, icons, authentica
 | --- | --- | --- |
 | Keiyoushi/Mihon | keiyoushi/extensions repo index.min.json → sources[].baseUrl | Apache-2.0; presently only a small placeholder set |
 | Aniyomi | aniyomiorg/aniyomi-extensions repo index.min.json → sources[].baseUrl | Apache-2.0; currently a small index |
-| Mangayomi manga/anime | kodjodevf/mangayomi-extensions index.json → baseUrl | Apache-2.0; **archived 2025** |
-| Mangayomi novels | Same repo novel_index.json → baseUrl | Apache-2.0; same independent family as manga |
+| Mangayomi manga/anime | kashrtx/yomi-extensions `index.json` / `anime_index.json`, Mallyd11/mangayomi-anime-extensions `anime_index.json`, Swakshan/mangayomi-swak-extensions `anime_index.json` → baseUrl | Apache-2.0; shared `mangayomi` family (replaces removed `kodjodevf` and `m2k3a` repos) |
+| Mangayomi novels | kashrtx/yomi-extensions `novel_index.json` → baseUrl | Apache-2.0; same independent `mangayomi` family |
 | Aidoku Community | Aidoku-Community/sources index.min.json → sources[].baseURL | MIT OR Apache-2.0 |
 | Miru | miru-project/repo index.json → webSite | MIT |
 | LNReader | LNReader/lnreader-plugins plugins/v3.0.0/.dist/plugins.min.json → site | Verify upstream per-plugin license; replaces obsolete lnreader-sources |
