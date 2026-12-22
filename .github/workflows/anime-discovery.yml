@@ -66,8 +66,8 @@ jobs:
           uv run ace-anime-discover --refresh --crawl-web \
             --crawl-requests "$CRAWL_REQUESTS" --crawl-seconds "$CRAWL_SECONDS" \
             --crawl-depth "$CRAWL_DEPTH" --crawl-workers 12 \
-            --crawl-seed-hosts 1400 --crawl-joined-hosts 1800 \
-            --crawl-pages-per-domain 3 --crawl-search-queries 24
+            --crawl-seed-hosts 2000 --crawl-joined-hosts 400 \
+            --crawl-pages-per-domain 5 --crawl-search-queries 24
       - name: Checkpoint persistent discovery state
         if: always()
         id: crawler_state
