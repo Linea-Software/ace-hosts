@@ -541,3 +541,59 @@ def test_refined_signals_never_bypass_vetoes_or_generic_prose(
     result = verify_content_page(_page(title, body, head=head), url, homepage_categories=categories)
     assert not result.verified
     assert result.negative_signals
+
+
+def test_insufficient_evidence_emits_finer_diagnostic_codes() -> None:
+    # Novel container + longform prose without chapter/novel context or links.
+    novel_no_ctx = verify_content_page(
+        _page(
+            "Crimson Lantern",
+            '<div class="novel-content"><p>' + _LONG_TEXT + "</p><p>" + _LONG_TEXT + "</p></div>",
+        ),
+        "https://site.example.org/entry/crimson-lantern",
+        homepage_categories=("manga",),
+    )
+    assert not novel_no_ctx.verified
+    assert "insufficient_content_evidence" in novel_no_ctx.codes
+    assert "missing_chapter_context" in novel_no_ctx.codes
+    assert "missing_novel_category" in novel_no_ctx.codes
+
+    # Video player without chapter context or episode links.
+    video_no_ctx = verify_content_page(
+        _page("Preview Trailer", '<div class="video-player"><video controls src="/t.mp4"></video></div>'),
+        "https://site.example.org/promo/trailer",
+        homepage_categories=("anime",),
+    )
+    assert not video_no_ctx.verified
+    assert "insufficient_content_evidence" in video_no_ctx.codes
+    assert "missing_chapter_context" in video_no_ctx.codes
+
+    # Single reader image without chapter context/links -> missing_second_signal.
+    one_img = verify_content_page(
+        _page("Cover Showcase", '<img src="/page-1.webp" alt="page 1">'),
+        "https://site.example.org/gallery/cover",
+        homepage_categories=("manga",),
+    )
+    assert not one_img.verified
+    assert "insufficient_content_evidence" in one_img.codes
+    assert "missing_second_signal" in one_img.codes
+
+    # No structural signals at all -> missing_media_or_reader.
+    empty = verify_content_page(
+        _page("About This Title", "<p>Short synopsis.</p>"),
+        "https://site.example.org/title/about",
+        homepage_categories=("anime",),
+    )
+    assert not empty.verified
+    assert "insufficient_content_evidence" in empty.codes
+    assert "missing_media_or_reader" in empty.codes
+
+    # Hard vetoes stay strictly authoritative and never emit insufficient codes.
+    vetoed = verify_content_page(
+        _page("Manga Review", '<div class="novel-content"><p>' + _LONG_TEXT + "</p><p>" + _LONG_TEXT + "</p></div>"),
+        "https://site.example.org/news/manga-review",
+        homepage_categories=("manga",),
+    )
+    assert not vetoed.verified
+    assert "editorial_page" in vetoed.codes
+    assert "missing_chapter_context" not in vetoed.codes

@@ -707,6 +707,30 @@ def render_run_report_markdown(path: Path) -> str:
                 + "GROUP BY reason_codes_json ORDER BY COUNT(*) DESC LIMIT 12"
             ).fetchall(),
         )
+        all_insufficient_rows = cast(
+            list[tuple[str, int]],
+            db.execute(
+                "SELECT reason_codes_json, COUNT(*) FROM page_events "
+                + "WHERE page_type='content' AND outcome='content_checked' "
+                + "AND reason_codes_json LIKE '%CONTENT_INSUFFICIENT_CONTENT_EVIDENCE_V1%' "
+                + "GROUP BY reason_codes_json"
+            ).fetchall(),
+        )
+        insufficient_code_counts: dict[str, int] = {}
+        for raw_codes, cnt in all_insufficient_rows:
+            parsed_codes = cast(object, json.loads(raw_codes))
+            if not isinstance(parsed_codes, list):
+                continue
+            for entry in cast(list[object], parsed_codes):
+                if (
+                    isinstance(entry, str)
+                    and entry.startswith("CONTENT_MISSING_")
+                    and entry.endswith("_V1")
+                ):
+                    insufficient_code_counts[entry] = insufficient_code_counts.get(entry, 0) + cnt
+        insufficient_breakdown = sorted(
+            insufficient_code_counts.items(), key=lambda kv: (-kv[1], kv[0])
+        )
         robots_rows = cast(
             list[tuple[str, int]],
             db.execute(
@@ -838,6 +862,17 @@ def render_run_report_markdown(path: Path) -> str:
         ])
         for codes, cnt in rejected_rows:
             lines.append(f"| `{codes}` | {cnt} |")
+
+        if insufficient_breakdown:
+            lines.extend([
+                "",
+                "### Insufficient Evidence Diagnostics",
+                "",
+                "| Diagnostic Code | Count |",
+                "| --- | ---: |",
+            ])
+            for diag_code, cnt in insufficient_breakdown:
+                lines.append(f"| `{diag_code}` | {cnt} |")
 
         if robots_rows:
             lines.extend([

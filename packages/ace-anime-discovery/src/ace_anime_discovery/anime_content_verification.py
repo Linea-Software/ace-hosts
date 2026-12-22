@@ -535,9 +535,47 @@ def verify_content_page(
     ):
         hard_veto.add("commerce_page")
     verified = bool(content_code) and not hard_veto
+    insufficient_codes: list[str] = []
     if not content_code:
         negatives.add("insufficient_content_evidence")
-    codes = (content_code,) if verified else tuple(sorted(hard_veto)) or ("insufficient_content_evidence",)
+        insufficient_codes.append("insufficient_content_evidence")
+        if not positives:
+            insufficient_codes.append("missing_media_or_reader")
+        else:
+            if (
+                parser.novel_container
+                and parser.novel_paragraphs >= 2
+                and parser.novel_chars >= 140
+                and not (chapter_context or novel_context or count_links >= 1 or "chapter" in types)
+            ):
+                insufficient_codes.append("missing_chapter_context")
+                if not (categories & _NOVELS):
+                    insufficient_codes.append("missing_novel_category")
+            elif has_video_player and not (chapter_context or episode_schema or count_links >= 1):
+                insufficient_codes.append("missing_chapter_context")
+            elif parser.reader_images >= 1 and not (
+                (parser.reader_images >= 2 and (parser.reader_container or chapter_context or comic_schema or count_links > 0))
+                or (parser.reader_images >= 1 and chapter_context and count_links >= 1)
+            ):
+                insufficient_codes.append(
+                    "missing_chapter_context" if parser.reader_images >= 2 else "missing_second_signal"
+                )
+            elif count_links >= 1 and not (parser.reader_images or has_video_player or parser.novel_container):
+                insufficient_codes.append(
+                    "missing_second_signal" if count_links == 1 else "missing_media_or_reader"
+                )
+            elif len(positives) == 1:
+                insufficient_codes.append("missing_second_signal")
+            elif not (chapter_context or novel_context or series_context):
+                insufficient_codes.append("missing_chapter_context")
+            else:
+                insufficient_codes.append("missing_media_or_reader")
+        for diag_code in insufficient_codes[1:]:
+            negatives.add(diag_code)
+    codes = (
+        (content_code,) if verified
+        else tuple(sorted(hard_veto)) or tuple(sorted(set(insufficient_codes)))
+    )
     return ContentVerificationResult(
         verified=verified,
         codes=codes,

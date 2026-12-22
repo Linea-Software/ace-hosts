@@ -644,3 +644,27 @@ def test_compaction_omits_run_touched_zero_evidence_dns_failures(tmp_path: Path)
     md = render_run_report_markdown(output)
     assert f"expanded: 2, compacted weak leads: {len(dead_hosts) + 1} ({len(dead_hosts)} touched this run)" in md
     assert "near.example.org" in md
+
+
+def test_markdown_report_surfaces_insufficient_evidence_diagnostics(tmp_path: Path) -> None:
+    from ace_anime_discovery.anime_run_report import RunReport, render_run_report_markdown
+
+    output = tmp_path / "diag-md.sqlite"
+    report = RunReport(output, "run-diag")
+    report.record_page(
+        "novel.example.org", "internal", "content", "content_checked",
+        reason_codes=("CONTENT_INSUFFICIENT_CONTENT_EVIDENCE_V1", "CONTENT_MISSING_CHAPTER_CONTEXT_V1"),
+    )
+    report.record_page(
+        "reader.example.org", "internal", "content", "content_checked",
+        reason_codes=("CONTENT_INSUFFICIENT_CONTENT_EVIDENCE_V1", "CONTENT_MISSING_CHAPTER_CONTEXT_V1"),
+    )
+    report.record_page(
+        "clip.example.org", "internal", "content", "content_checked",
+        reason_codes=("CONTENT_INSUFFICIENT_CONTENT_EVIDENCE_V1", "CONTENT_MISSING_MEDIA_OR_READER_V1"),
+    )
+    report.close()
+    md = render_run_report_markdown(output)
+    assert "### Insufficient Evidence Diagnostics" in md
+    assert "| `CONTENT_MISSING_CHAPTER_CONTEXT_V1` | 2 |" in md
+    assert "| `CONTENT_MISSING_MEDIA_OR_READER_V1` | 1 |" in md
