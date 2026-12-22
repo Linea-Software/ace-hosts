@@ -22,7 +22,7 @@ dependencies = [
     "ace-anime-discovery==0.1.0",
     "ace-category-crawlers==0.1.0",
     "ace-discovery-core==0.1.0",
-    "playwright==1.65.1",
+    "playwright==1.66.1",
     "python-dotenv==1.2.4",
     "requests==2.34.2",
     "tqdm==4.70.1",
