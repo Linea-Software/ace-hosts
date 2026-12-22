@@ -80,6 +80,10 @@ class CategoryFrontier:
             );
             CREATE INDEX IF NOT EXISTS host_evidence_kind
                 ON host_evidence(host, kind);
+            CREATE TABLE IF NOT EXISTS run_state (
+                key TEXT PRIMARY KEY,
+                value INTEGER NOT NULL
+            );
         """ + ROBOTS_CACHE_TABLE_SQL)
         self.conn.execute("UPDATE frontier SET status='pending' WHERE status='inflight'")
         self.conn.commit()
@@ -128,6 +132,25 @@ class CategoryFrontier:
                 + "delay=excluded.delay, redirect_target=excluded.redirect_target, "
                 + "expires_at=excluded.expires_at",
                 batch,
+            )
+
+    def search_cursor(self) -> int:
+        row = cast(
+            tuple[int] | None,
+            self.conn.execute(
+                "SELECT value FROM run_state WHERE key='search_cursor'"
+            ).fetchone(),
+        )
+        return int(row[0]) if row else 0
+
+    def advance_search_cursor(self, count: int) -> None:
+        if count <= 0:
+            return
+        with self.conn:
+            self.conn.execute(
+                "INSERT INTO run_state(key, value) VALUES('search_cursor', ?) "
+                + "ON CONFLICT(key) DO UPDATE SET value=value+excluded.value",
+                (count,),
             )
 
     def close(self) -> None:

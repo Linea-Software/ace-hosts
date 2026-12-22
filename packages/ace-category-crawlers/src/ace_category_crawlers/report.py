@@ -120,8 +120,14 @@ def render_category_report_markdown(path: Path) -> str:
         category = str(stats.get("category") or "unknown")
         requests = _as_int(stats.get("requests"))
         duration = _as_float(stats.get("duration_seconds"))
+        rps = _as_float(stats.get("requests_per_second"))
+        if rps <= 0 and duration > 0:
+            rps = requests / duration
         total_candidates = _as_int(stats.get("candidates"))
         review_eligible = _as_int(stats.get("review_eligible"))
+        seed_dir_queued = _as_int(stats.get("seed_dir_hosts_queued"))
+        raw_funnel = stats.get("funnel")
+        funnel = cast(dict[str, object], raw_funnel) if isinstance(raw_funnel, dict) else {}
 
         outcome_rows = cast(
             list[tuple[str, int]],
@@ -142,15 +148,34 @@ def render_category_report_markdown(path: Path) -> str:
             f"# {category} Discovery Report",
             "",
             f"- **Report DB size:** {size_kib:.1f} KiB",
-            f"- **Requests:** {requests}",
             f"- **Duration:** {duration:.2f} s",
+            f"- **Requests:** {requests} ({rps:.2f} req/s)",
             f"- **Candidates:** {total_candidates} (review-eligible: **{review_eligible}**)",
+        ]
+        if seed_dir_queued:
+            lines.append(f"- **Seed-dir leads queued:** {seed_dir_queued}")
+        if funnel:
+            lines.extend([
+                "",
+                "## Current-Run Funnel",
+                "",
+                "| Stage | Count |",
+                "| --- | ---: |",
+                f"| Attempted Hosts | {_as_int(funnel.get('attempted_hosts'))} |",
+                f"| Homepages Checked | {_as_int(funnel.get('homepage_checked_hosts'))} |",
+                f"| Homepages Verified | {_as_int(funnel.get('homepage_verified_hosts'))} |",
+                f"| Content Checked Hosts | {_as_int(funnel.get('content_checked_hosts'))} |",
+                f"| Content Verified Hosts | {_as_int(funnel.get('content_verified_hosts'))} |",
+                f"| Sitemap Links Queued | {_as_int(funnel.get('sitemap_links_queued'))} |",
+                f"| Search Leads Queued | {_as_int(funnel.get('search_leads_queued'))} |",
+            ])
+        lines.extend([
             "",
             "## Outcomes",
             "",
             "| Outcome | Count |",
             "| --- | ---: |",
-        ]
+        ])
         for outcome, count in outcome_rows:
             lines.append(f"| {outcome} | {count} |")
 

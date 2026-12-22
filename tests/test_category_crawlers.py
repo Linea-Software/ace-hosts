@@ -87,6 +87,8 @@ def test_end_to_end_category_crawler_requires_homepage_and_two_pages(tmp_path: P
     def fetch(url: str, _budget: object, **_kwargs: object) -> PageResponse:
         if url.endswith("/robots.txt"):
             return PageResponse(404, "text/plain", b"")
+        if url.endswith("/sitemap.xml"):
+            return PageResponse(404, "text/plain", b"")
         if url == f"https://{host}/":
             return PageResponse(
                 200, "text/html",
@@ -166,3 +168,177 @@ def test_category_redirect_inherits_parent_priority(tmp_path: Path) -> None:
         "redirect:public-index:dir.example.org", 60,
     )
     del tmp_path
+
+
+def test_gambling_verifier_vetoes_edu_and_regulatory_domains() -> None:
+    verifier = GAMBLING_PROFILE.verifier
+    page = parse_html(_html("Online Casino Study", "<p>Sports betting odds 18+ Bet now</p>"))
+    assert not verifier.verify_homepage(page, "https://research.university.edu/").verified
+    assert not verifier.verify_homepage(page, "https://gaming.state.gov/").verified
+    assert not verifier.verify_homepage(page, "https://commission.ac.uk/").verified
+    assert not verifier.verify_content_page(page, "https://research.university.edu/casino/report", homepage_verified=True).verified
+    assert not verifier.verify_content_page(page, "https://gaming.state.gov/betting/rules", homepage_verified=True).verified
+
+
+def test_seed_dir_loader_streams_and_respects_skip_and_limit(tmp_path: Path) -> None:
+    from ace_category_crawlers.cli import load_seed_dir_hosts
+
+    seed_dir = tmp_path / "downloads" / "streaming"
+    seed_dir.mkdir(parents=True)
+    (seed_dir / ".ace-hosts-sources").write_text("hidden.example.org\n", encoding="utf-8")
+    (seed_dir / "a.txt").write_text(
+        "||alpha.example.org^\n0.0.0.0 skip.example.org\ngithub.com\nalpha.example.org\n",
+        encoding="utf-8",
+    )
+    (seed_dir / "b.txt").write_text(
+        "beta.example.org\ngamma.example.org\n",
+        encoding="utf-8",
+    )
+    hosts = load_seed_dir_hosts(seed_dir, limit=2, skip_hosts={"skip.example.org"})
+    assert hosts == ["alpha.example.org", "beta.example.org"]
+
+
+def test_category_crawler_sitemap_discovery_is_topical_only(tmp_path: Path) -> None:
+    fetched: list[str] = []
+    host = "streamhub.example.org"
+
+    def fetch(url: str, _budget: object, **_kwargs: object) -> PageResponse:
+        fetched.append(url)
+        if url.endswith("/robots.txt"):
+            return PageResponse(404, "text/plain", b"")
+        if url == f"https://bakery.example.org/":
+            return PageResponse(200, "text/html", _html("Local Bakery", "<h1>Bread</h1>").encode("utf-8"))
+        if url == f"https://{host}/":
+            return PageResponse(200, "text/html", _html("StreamHub - Watch Movies Online", "<h1>Streaming</h1>").encode("utf-8"))
+        if url == f"https://{host}/sitemap.xml":
+            return PageResponse(
+                200, "application/xml",
+                (
+                    '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'
+                    + f"<url><loc>https://{host}/news/movie-update</loc></url>"
+                    + f"<url><loc>https://{host}/tag/movies</loc></url>"
+                    + f"<url><loc>https://{host}/watch/solaris</loc></url>"
+                    + "</urlset>"
+                ).encode("utf-8"),
+            )
+        if url == f"https://{host}/watch/solaris":
+            return PageResponse(
+                200, "text/html",
+                _html("Solaris - Stream", '<video controls src="/s.mp4"></video>').encode("utf-8"),
+            )
+        raise AssertionError(f"unexpected fetch: {url}")
+
+    crawler = CategoryCrawler(
+        STREAMING_PROFILE,
+        RunnerConfig(
+            state_path=tmp_path / "sitemap.sqlite",
+            max_requests=20,
+            max_seconds=60,
+            max_depth=2,
+            max_pages_domain=4,
+            concurrency=2,
+            delay=0,
+        ),
+        fetch=fetch,
+    )
+    try:
+        crawler.seed(hosts=["bakery.example.org", host], with_public_indexes=False)
+        candidates, stats = crawler.run()
+    finally:
+        crawler.close()
+
+    assert "https://bakery.example.org/sitemap.xml" not in fetched
+    assert f"https://{host}/sitemap.xml" in fetched
+    assert f"https://{host}/watch/solaris" in fetched
+    assert f"https://{host}/news/movie-update" not in fetched
+    assert f"https://{host}/tag/movies" not in fetched
+    funnel = stats["funnel"]
+    assert isinstance(funnel, dict)
+    assert funnel["sitemap_links_queued"] == 1
+    assert any(c.hostname == host and c.verified_pages == 1 for c in candidates)
+
+
+def test_category_crawler_brave_search_and_markdown_funnel(tmp_path: Path) -> None:
+    import json
+
+    from ace_category_crawlers.report import render_category_report_markdown, write_category_report
+
+    calls: list[tuple[str, str]] = []
+
+    def fetch(url: str, _budget: object, **kwargs: object) -> PageResponse:
+        from typing import cast
+
+        raw_headers = kwargs.get("headers")
+        token = (
+            cast(dict[str, str], raw_headers).get("X-Subscription-Token", "")
+            if isinstance(raw_headers, dict)
+            else ""
+        )
+        calls.append((url, token))
+        if len(calls) == 1:
+            payload = {
+                "web": {
+                    "results": [
+                        {"url": "https://aistudio.example.org/chat", "title": "AI Studio"},
+                        {"url": "http://insecure.example.org/", "title": "Ignored"},
+                        {"url": "https://github.com/org/repo", "title": "Shared ignored"},
+                    ]
+                }
+            }
+            return PageResponse(200, "application/json", json.dumps(payload).encode("utf-8"))
+        return PageResponse(429, "application/json", b"")
+
+    crawler = CategoryCrawler(
+        AI_TOOLS_PROFILE,
+        RunnerConfig(
+            state_path=tmp_path / "search.sqlite",
+            max_requests=10,
+            max_seconds=60,
+            concurrency=1,
+            delay=0,
+        ),
+        fetch=fetch,
+    )
+    try:
+        queued = crawler.search("test-token", max_queries=3)
+        assert queued == 1
+        # Second call hit 429 and stopped immediately (did not attempt 3rd query).
+        assert len(calls) == 2
+        assert calls[0][1] == "test-token"
+        assert crawler.frontier.search_cursor() == 2
+        assert "aistudio.example.org" in {
+            item.host for item in crawler.frontier.claim(4, max_pages_domain=1)
+        }
+    finally:
+        crawler.close()
+
+    report_path = tmp_path / "ai-report.sqlite"
+    write_category_report(
+        report_path,
+        candidates=[],
+        stats={
+            "category": "ai-tools",
+            "requests": 2,
+            "duration_seconds": 1.0,
+            "requests_per_second": 2.0,
+            "seed_dir_hosts_queued": 5,
+            "candidates": 0,
+            "review_eligible": 0,
+            "funnel": {
+                "attempted_hosts": 1,
+                "homepage_checked_hosts": 1,
+                "homepage_verified_hosts": 1,
+                "content_checked_hosts": 0,
+                "content_verified_hosts": 0,
+                "sitemap_links_queued": 2,
+                "search_leads_queued": 1,
+            },
+            "outcomes": {"search-http-429": 1},
+        },
+    )
+    md = render_category_report_markdown(report_path)
+    assert "## Current-Run Funnel" in md
+    assert "| Search Leads Queued | 1 |" in md
+    assert "| Sitemap Links Queued | 2 |" in md
+    assert "Seed-dir leads queued:** 5" in md
+    assert "2.00 req/s" in md

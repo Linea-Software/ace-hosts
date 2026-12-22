@@ -4,12 +4,16 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import os
+from collections.abc import Collection
 from pathlib import Path
 
 from ace_discovery_core.domain import (
     PROJECT_ROOT,
     atomic_write_lines,
     iter_domains,
+    normalize_hostname,
+    safe_hostname,
     setup_logging,
 )
 from ace_discovery_core.profile import CategoryProfile
@@ -43,6 +47,9 @@ class CliArgs(argparse.Namespace):
     whitelist: Path = PROJECT_ROOT / "whitelist.txt"
     directory_url: list[str] | None = None
     seed_file: Path | None = None
+    seed_dir: Path | None = None
+    max_seed_hosts: int = 400
+    search_queries: int = 0
     no_public_indexes: bool = False
     requests: int = 400
     seconds: int = 600
@@ -50,6 +57,31 @@ class CliArgs(argparse.Namespace):
     workers: int = 8
     pages_per_domain: int = 4
     propose: bool = False
+
+
+def load_seed_dir_hosts(
+    seed_dir: Path,
+    *,
+    limit: int,
+    skip_hosts: Collection[str] = (),
+) -> list[str]:
+    """Stream up to ``limit`` discovery-only seed hosts from downloaded list files."""
+    if limit <= 0 or not seed_dir.is_dir():
+        return []
+    seen: set[str] = set()
+    selected: list[str] = []
+    for entry in sorted(seed_dir.iterdir()):
+        if not entry.is_file() or entry.name.startswith("."):
+            continue
+        for raw in iter_domains(entry):
+            host = normalize_hostname(raw)
+            if not host or host in seen or host in skip_hosts or not safe_hostname(host):
+                continue
+            seen.add(host)
+            selected.append(host)
+            if len(selected) >= limit:
+                return selected
+    return selected
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -63,6 +95,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--whitelist", type=Path, default=CliArgs.whitelist)
     parser.add_argument("--directory-url", action="append", default=[])
     parser.add_argument("--seed-file", type=Path)
+    parser.add_argument("--seed-dir", type=Path, help="Optional downloaded list dir for discovery-only seeds")
+    parser.add_argument("--max-seed-hosts", type=int, default=400)
+    parser.add_argument("--search-queries", type=int, default=0, help="Optional Brave Search API queries")
     parser.add_argument("--no-public-indexes", action="store_true")
     parser.add_argument("--requests", type=int, default=400)
     parser.add_argument("--seconds", type=int, default=600)
@@ -90,9 +125,17 @@ def main(argv: list[str] | None = None) -> int:
     ):
         if path.is_file():
             skip_hosts.update(iter_domains(path))
-    seed_hosts: set[str] = (
-        set(iter_domains(args.seed_file)) if args.seed_file and args.seed_file.is_file() else set()
-    )
+    seed_hosts: list[str] = []
+    if args.seed_file and args.seed_file.is_file():
+        seed_hosts.extend(iter_domains(args.seed_file))
+    seed_dir_queued = 0
+    if args.seed_dir is not None:
+        from_dir = load_seed_dir_hosts(
+            args.seed_dir, limit=args.max_seed_hosts, skip_hosts=skip_hosts,
+        )
+        seed_dir_queued = len(from_dir)
+        seed_hosts.extend(from_dir)
+    search_token = os.environ.get("ACE_DISCOVERY_BRAVE_API_KEY", "").strip() or None
     crawler = CategoryCrawler(
         profile,
         RunnerConfig(
@@ -111,7 +154,11 @@ def main(argv: list[str] | None = None) -> int:
             directories=tuple(args.directory_url or []),
             with_public_indexes=not args.no_public_indexes,
         )
+        if args.search_queries > 0 and search_token:
+            crawler.search(search_token, max_queries=args.search_queries)
         candidates, stats = crawler.run()
+        if seed_dir_queued:
+            stats["seed_dir_hosts_queued"] = seed_dir_queued
     finally:
         crawler.close()
     output_dir.mkdir(parents=True, exist_ok=True)
