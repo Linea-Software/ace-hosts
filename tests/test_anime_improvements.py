@@ -541,3 +541,58 @@ def test_novel_container_with_substantial_chapter_prose_verifies() -> None:
     )
     assert not blog_res.verified
     assert "editorial_page" in blog_res.negative_signals
+
+
+def test_frontier_migration_prunes_stale_non_content_internal_urls(tmp_path: Path) -> None:
+    import sqlite3
+
+    db = tmp_path / "state.sqlite"
+    first = Frontier(db)
+    first.close()
+    with sqlite3.connect(db) as conn:
+        conn.execute("DELETE FROM run_state WHERE key='internal_route_filter_version'")
+        conn.executemany(
+            "INSERT OR REPLACE INTO frontier(url,host,depth,priority,source,kind,status) "
+            + "VALUES(?,?,?,?,?,?,?)",
+            [
+                ("https://site.example.org/genre/manga", "site.example.org", 1, 80, "internal:site.example.org", "lead", "pending"),
+                ("https://site.example.org/news/update", "site.example.org", 1, 80, "sitemap:site.example.org", "lead", "pending"),
+                ("https://site.example.org/manga/starlight", "site.example.org", 1, 80, "internal:site.example.org", "lead", "pending"),
+            ],
+        )
+    second = Frontier(db)
+    try:
+        remaining = {
+            row[0] for row in cast(
+                list[tuple[str]],
+                second.conn.execute("SELECT url FROM frontier").fetchall(),
+            )
+        }
+    finally:
+        second.close()
+    assert remaining == {"https://site.example.org/manga/starlight"}
+
+
+def test_qualified_host_defers_extra_pending_internal_urls(tmp_path: Path) -> None:
+    state = tmp_path / "state.sqlite"
+    host = "qualified.example.org"
+    frontier = Frontier(state)
+    try:
+        frontier.add(f"https://{host}/manga/ch-1", depth=1, source=f"internal:{host}", priority=80)
+        frontier.add(f"https://{host}/manga/ch-2", depth=1, source=f"internal:{host}", priority=80)
+        frontier.add(f"https://{host}/manga/ch-3", depth=1, source=f"internal:{host}", priority=80)
+        frontier.evidence(Evidence(host, "Qualified Manga", "manga", ("en",), "site-homepage", None, "web-lead", "html-title-description", origin=f"https://{host}/"))
+        frontier.evidence(Evidence(host, "Chapter One Title", "manga", ("en",), "site-internal-page", None, "web-lead", "verified-content-page", origin=f"https://{host}/manga/ch-1"))
+        assert not frontier.is_host_qualified(host)
+        frontier.evidence(Evidence(host, "Chapter Two Title", "manga", ("en",), "site-internal-page", None, "web-lead", "verified-content-page", origin=f"https://{host}/manga/ch-2"))
+        assert frontier.is_host_qualified(host)
+        assert frontier.defer_qualified_host_internal(host) == 3
+        statuses = {
+            row[0] for row in cast(
+                list[tuple[str]],
+                frontier.conn.execute("SELECT status FROM frontier WHERE host=?", (host,)).fetchall(),
+            )
+        }
+        assert statuses == {"deferred"}
+    finally:
+        frontier.close()

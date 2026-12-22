@@ -435,7 +435,7 @@ class WebCrawler:
                     response = self._request(robots_url, max_bytes=MAX_ROBOTS)
                     seen_robots = {robots_url}
                     for _ in range(2):
-                        if response.status not in (301, 302, 307, 308) or not response.location:
+                        if response.status not in (301, 302, 303, 307, 308) or not response.location:
                             break
                         target = normalize_url(urljoin(robots_url, response.location))
                         if not target:
@@ -774,10 +774,20 @@ class WebCrawler:
                 ))
         if structured_content and host not in self._run_attempted_homepages:
             self.frontier.prioritize_homepage(host)
-        for loc in data.sitemap_paths:
-            self.frontier.add(
-                loc, depth=page.depth + 1, source="sitemap:" + host, priority=25,
-            )
+        already_qualified = (
+            page.kind != "directory"
+            and ((is_homepage and bool(categories)) or structured_content)
+            and self.frontier.is_host_qualified(host)
+        )
+        if already_qualified:
+            deferred = self.frontier.defer_qualified_host_internal(host)
+            if deferred:
+                logger.debug("crawl early-stop: deferred %d internal URLs for %s", deferred, host)
+        if not already_qualified:
+            for loc in data.sitemap_paths:
+                self.frontier.add(
+                    loc, depth=page.depth + 1, source="sitemap:" + host, priority=25,
+                )
         if page.depth >= self.config.max_depth or not (categories or page.kind == "directory"):
             self.frontier.complete(page)
             return
@@ -786,9 +796,10 @@ class WebCrawler:
             if target is None:
                 continue
             if target == host:
-                self.frontier.add(
-                    url, depth=page.depth + 1, source="internal:" + host, priority=80,
-                )
+                if not already_qualified:
+                    self.frontier.add(
+                        url, depth=page.depth + 1, source="internal:" + host, priority=80,
+                    )
             elif safe_hostname(target) and not self.frontier.is_skipped(target):
                 self.frontier.add(
                     "https://" + target + "/", depth=page.depth + 1,

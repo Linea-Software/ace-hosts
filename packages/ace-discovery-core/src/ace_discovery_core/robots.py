@@ -77,7 +77,7 @@ class RobotsCache:
             response = request_fn(robots_url, max_bytes=MAX_ROBOTS)
             seen = {robots_url}
             for _ in range(2):
-                if response.status not in (301, 302, 307, 308) or not response.location:
+                if response.status not in (301, 302, 303, 307, 308) or not response.location:
                     break
                 target = normalize_url(urljoin(robots_url, response.location))
                 if not target:

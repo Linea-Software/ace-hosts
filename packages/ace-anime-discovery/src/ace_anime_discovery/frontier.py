@@ -20,6 +20,7 @@ from urllib.parse import urlsplit
 
 from ace_anime_discovery.anime_crawl_policy import public_crawl_url
 from ace_anime_discovery.anime_diagnostics import source_group
+from ace_discovery_core.html_helpers import is_non_content_internal_url
 from ace_anime_discovery.http_client import normalize_url
 from ace_anime_discovery.taxonomy import CONTENT_TYPES, Evidence, is_shared, safe_hostname
 
@@ -202,6 +203,33 @@ class Frontier:
                     "INSERT OR REPLACE INTO run_state(key,value) VALUES('site_evidence_policy_version',4)"
                 )
             logger.info("crawl migration: invalidated %d stale site observations", stale)
+        route_filter = cast(
+            tuple[int] | None,
+            self.conn.execute(
+                "SELECT value FROM run_state WHERE key='internal_route_filter_version'"
+            ).fetchone(),
+        )
+        if route_filter is None or route_filter[0] < 1:
+            pending_internal = cast(
+                list[tuple[str]],
+                self.conn.execute(
+                    "SELECT url FROM frontier WHERE status='pending' "
+                    + "AND (source LIKE 'internal:%' OR source LIKE 'sitemap:%')"
+                ).fetchall(),
+            )
+            stale_urls = [url for (url,) in pending_internal if is_non_content_internal_url(url)]
+            with self.conn:
+                if stale_urls:
+                    self.conn.executemany(
+                        "DELETE FROM frontier WHERE url=?",
+                        [(url,) for url in stale_urls],
+                    )
+                self.conn.execute(
+                    "INSERT OR REPLACE INTO run_state(key,value) "
+                    + "VALUES('internal_route_filter_version',1)"
+                )
+            if stale_urls:
+                logger.info("crawl migration: pruned %d stale non-content pending URLs", len(stale_urls))
 
     def _init_scheduler(self) -> None:
         """Maintain indexed queue heads per host and crawl stage."""
@@ -517,6 +545,54 @@ class Frontier:
                 "DELETE FROM evidence WHERE host=? AND repository='site-internal-page' AND origin=?",
                 (host, url),
             )
+
+    def is_host_qualified(self, host: str) -> bool:
+        """Return True when host already has a topical homepage and >=2 verified pages/titles."""
+        has_home = cast(
+            tuple[int] | None,
+            self.conn.execute(
+                "SELECT 1 FROM evidence WHERE host=? AND repository='site-homepage' LIMIT 1",
+                (host,),
+            ).fetchone(),
+        )
+        if has_home is None:
+            return False
+        rows = cast(
+            list[tuple[str, str]],
+            self.conn.execute(
+                "SELECT origin, payload FROM evidence "
+                + "WHERE host=? AND repository='site-internal-page' "
+                + "AND field='verified-content-page'",
+                (host,),
+            ).fetchall(),
+        )
+        pages: dict[str, set[str]] = {}
+        for origin, payload in rows:
+            parts = urlsplit(origin)
+            if parts.scheme != "https" or parts.hostname != host or parts.path == "/":
+                continue
+            canonical = f"https://{host}{parts.path}"
+            titles = pages.setdefault(canonical, set())
+            try:
+                raw_name = cast(dict[str, object], json.loads(payload)).get("name")
+                if isinstance(raw_name, str) and len(raw_name.strip()) >= 8:
+                    titles.add(raw_name.strip().casefold())
+            except ValueError:
+                continue
+        distinct_titles = {min(titles) for titles in pages.values() if titles}
+        return len(pages) >= 2 and len(distinct_titles) >= 2
+
+    def defer_qualified_host_internal(self, host: str) -> int:
+        """Defer pending internal/sitemap pages for an already-qualified host."""
+        until = time.time() + 30 * 86400
+        with self.conn:
+            removed = self.conn.execute(
+                "UPDATE frontier SET status='deferred', error='already-qualified', "
+                + "next_check=? WHERE host=? AND status='pending' "
+                + "AND (source LIKE 'internal:%' OR source LIKE 'sitemap:%')",
+                (until, host),
+            ).rowcount
+        return removed
 
     def _next_scheduled_row(
         self, lane: int, now: float, *, source_class: str | None = None,
