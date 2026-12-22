@@ -760,6 +760,67 @@ class Frontier:
                 return row
         return None
 
+    def _next_topical_incomplete_row(
+        self,
+        *,
+        exclude_joined: bool = False,
+        exclude_outbound: bool = False,
+    ) -> tuple[str, str, int, str, str, float] | None:
+        """Prioritize lane-1 internal/sitemap pages for topical homepages with <2 verified pages."""
+        cursor = cast(
+            tuple[str, float],
+            self.conn.execute(
+                "SELECT last_host,last_due FROM frontier_scheduler_cursor WHERE lane=1",
+            ).fetchone(),
+        )
+        filters = ""
+        if exclude_joined:
+            filters += " AND s.source_class!='joined-candidate'"
+        if exclude_outbound:
+            filters += " AND s.source_class!='outbound'"
+        query = f"""
+            SELECT f.url,f.host,f.depth,f.source,f.kind,s.ready_at,
+                (
+                    SELECT COUNT(DISTINCT ev2.origin)
+                    FROM evidence AS ev2
+                    WHERE ev2.host=s.host
+                      AND ev2.repository='site-internal-page'
+                      AND ev2.field='verified-content-page'
+                ) AS verified_count
+            FROM frontier_schedule AS s
+            JOIN frontier AS f ON f.url=s.url
+            WHERE s.lane=1
+              AND (f.source LIKE 'internal:%' OR f.source LIKE 'sitemap:%')
+              AND EXISTS(
+                  SELECT 1 FROM evidence AS ev
+                  WHERE ev.host=s.host AND ev.repository='site-homepage'
+              )
+              AND NOT EXISTS(
+                  SELECT 1 FROM exhausted_hosts AS e WHERE e.host=s.host
+              )
+              AND NOT EXISTS(
+                  SELECT 1 FROM claimed_batch AS b WHERE b.host=s.host
+              )
+              AND NOT EXISTS(
+                  SELECT 1 FROM skipped_hosts AS k WHERE k.host=s.host
+              ){filters}
+            ORDER BY
+                CASE WHEN verified_count=0 THEN 0 ELSE 1 END,
+                CASE WHEN s.host>? THEN 0 ELSE 1 END,
+                f.priority DESC,
+                s.host
+        """
+        cur = self.conn.execute(query, (cursor[0],))
+        try:
+            for row in cast(list[tuple[str, str, int, str, str, float, int]], cur.fetchall()):
+                url, host, depth, source, kind, due, verified_count = row
+                if verified_count >= 2 and self.is_host_qualified(host):
+                    continue
+                return (url, host, depth, source, kind, due)
+        finally:
+            cur.close()
+        return None
+
     def claim(
         self,
         limit: int,
@@ -837,6 +898,18 @@ class Frontier:
                         if candidate is None and joined_allowed:
                             candidate = self._next_scheduled_row(
                                 lane, now, source_class="joined-candidate"
+                            )
+                    elif lane == 1:
+                        candidate = self._next_topical_incomplete_row(
+                            exclude_joined=not joined_allowed,
+                            exclude_outbound=not outbound_allowed,
+                        )
+                        if candidate is None:
+                            candidate = self._next_scheduled_row(
+                                lane,
+                                now,
+                                exclude_joined=not joined_allowed,
+                                exclude_outbound=not outbound_allowed,
                             )
                     else:
                         candidate = self._next_scheduled_row(

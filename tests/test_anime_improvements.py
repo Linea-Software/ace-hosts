@@ -657,3 +657,89 @@ def test_outbound_attempt_cap_preserves_catalog_budget(tmp_path: Path) -> None:
 
     assert claimed.count("outbound:seed.example.org") == 2
     assert "catalog" in claimed
+
+
+def test_lane1_prioritizes_topical_homepages_without_verified_pages(tmp_path: Path) -> None:
+    frontier = Frontier(tmp_path / "lane1.sqlite")
+    try:
+        # Alphabetically earlier hosts without homepage evidence or already having 1 page.
+        assert frontier.add(
+            "https://aaa-no-home.example.org/manga/ch-1",
+            depth=1, source="internal:aaa-no-home.example.org", priority=90,
+        )
+        assert frontier.add(
+            "https://bbb-one-page.example.org/manga/ch-2",
+            depth=1, source="internal:bbb-one-page.example.org", priority=90,
+        )
+        frontier.evidence(Evidence(
+            "bbb-one-page.example.org", "One Page Manga", "manga", ("en",),
+            "site-homepage", None, "web-lead", "html-title-description",
+            origin="https://bbb-one-page.example.org/",
+        ))
+        frontier.evidence(Evidence(
+            "bbb-one-page.example.org", "Chapter One Title", "manga", ("en",),
+            "site-internal-page", None, "web-lead", "verified-content-page",
+            origin="https://bbb-one-page.example.org/manga/ch-1",
+        ))
+        # Already-qualified host must not be picked ahead of incomplete hosts.
+        assert frontier.add(
+            "https://ccc-qualified.example.org/manga/ch-3",
+            depth=1, source="internal:ccc-qualified.example.org", priority=95,
+        )
+        frontier.evidence(Evidence(
+            "ccc-qualified.example.org", "Qualified Manga", "manga", ("en",),
+            "site-homepage", None, "web-lead", "html-title-description",
+            origin="https://ccc-qualified.example.org/",
+        ))
+        frontier.evidence(Evidence(
+            "ccc-qualified.example.org", "First Chapter Title", "manga", ("en",),
+            "site-internal-page", None, "web-lead", "verified-content-page",
+            origin="https://ccc-qualified.example.org/manga/ch-1",
+        ))
+        frontier.evidence(Evidence(
+            "ccc-qualified.example.org", "Second Chapter Title", "manga", ("en",),
+            "site-internal-page", None, "web-lead", "verified-content-page",
+            origin="https://ccc-qualified.example.org/manga/ch-2",
+        ))
+        # Topical homepage with zero verified content pages must be claimed first.
+        assert frontier.add(
+            "https://zzz-zero-pages.example.org/manga/ch-1",
+            depth=1, source="internal:zzz-zero-pages.example.org", priority=50,
+        )
+        frontier.evidence(Evidence(
+            "zzz-zero-pages.example.org", "Zero Pages Manga", "manga", ("en",),
+            "site-homepage", None, "web-lead", "html-title-description",
+            origin="https://zzz-zero-pages.example.org/",
+        ))
+
+        claimed = frontier.claim(4, max_pages_domain=1)
+        urls = [page.url for page in claimed]
+        assert urls[:2] == [
+            "https://zzz-zero-pages.example.org/manga/ch-1",
+            "https://bbb-one-page.example.org/manga/ch-2",
+        ]
+        assert set(urls[2:]) == {
+            "https://aaa-no-home.example.org/manga/ch-1",
+            "https://ccc-qualified.example.org/manga/ch-3",
+        }
+    finally:
+        frontier.close()
+
+
+def test_lane1_topical_priority_respects_max_pages_domain(tmp_path: Path) -> None:
+    frontier = Frontier(tmp_path / "lane1-quota.sqlite")
+    try:
+        host = "topical.example.org"
+        frontier.evidence(Evidence(
+            host, "Topical Manga", "manga", ("en",),
+            "site-homepage", None, "web-lead", "html-title-description",
+            origin=f"https://{host}/",
+        ))
+        assert frontier.add(f"https://{host}/manga/ch-1", depth=1, source=f"internal:{host}", priority=80)
+        assert frontier.add(f"https://{host}/manga/ch-2", depth=1, source=f"internal:{host}", priority=80)
+        first = frontier.claim(1, max_pages_domain=1)
+        assert len(first) == 1
+        frontier.complete(first[0])
+        assert frontier.claim(1, max_pages_domain=1) == []
+    finally:
+        frontier.close()
