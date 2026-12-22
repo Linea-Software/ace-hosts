@@ -599,3 +599,77 @@ def test_crawler_respects_max_joined_attempts_config(tmp_path: Path) -> None:
         crawler.close()
     homepage_fetches = [u for u in fetched if not u.endswith("/robots.txt")]
     assert len(homepage_fetches) == 2
+
+
+def test_redirect_inherits_parent_source_class_and_priority(tmp_path: Path) -> None:
+    from typing import cast
+
+    from ace_anime_discovery.anime_crawler import PageResponse, _scheduler_source_class
+    from ace_anime_discovery.anime_diagnostics import source_group
+    from ace_anime_discovery.frontier import redirect_source_and_priority
+
+    assert redirect_source_and_priority("joined-candidate", "j.example.org") == ("redirect:joined:j.example.org", 20)
+    assert redirect_source_and_priority("outbound:s.example.org", "o.example.org") == ("redirect:outbound:o.example.org", 50)
+    assert redirect_source_and_priority("catalog", "c.example.org") == ("redirect:catalog:c.example.org", 35)
+    assert redirect_source_and_priority("brave-search:en", "b.example.org") == ("redirect:brave-search:b.example.org", 75)
+    assert redirect_source_and_priority("redirect:joined:a.example.org", "b.example.org") == ("redirect:joined:b.example.org", 20)
+    assert redirect_source_and_priority("other-source", "x.example.org") == ("redirect:x.example.org", 30)
+
+    assert _scheduler_source_class("redirect:joined:j.example.org") == "joined-candidate"
+    assert _scheduler_source_class("redirect:outbound:o.example.org") == "outbound"
+    assert _scheduler_source_class("redirect:catalog:c.example.org") == "catalog"
+    assert source_group("redirect:joined:j.example.org") == "redirect"
+
+    # End-to-end: redirect from joined-candidate keeps low priority & joined cap.
+    def fetch(url: str, _budget: object, **_kwargs: object) -> PageResponse:
+        if url.endswith("/robots.txt"):
+            return PageResponse(404, "text/plain", b"")
+        if url == "https://old-joined.example.org/":
+            return PageResponse(301, "text/html", b"", "https://new-joined.example.org/")
+        return PageResponse(200, "text/html", b"<title>Other</title>")
+
+    crawler = WebCrawler(
+        CrawlConfig(
+            tmp_path / "redir-inherit.sqlite",
+            max_browser=0,
+            delay=0,
+            max_requests=10,
+            max_joined_attempts=1,
+            concurrency=1,
+        ),
+        fetch=fetch,
+    )
+    try:
+        assert crawler.frontier.add("https://old-joined.example.org/", depth=0, source="joined-candidate", priority=20)
+        crawler.run()
+        row = cast(
+            tuple[str, int, str] | None,
+            crawler.frontier.conn.execute(
+                "SELECT source, priority, status FROM frontier WHERE url='https://new-joined.example.org/'"
+            ).fetchone(),
+        )
+        assert row == ("redirect:joined:old-joined.example.org", 20, "pending")
+    finally:
+        crawler.close()
+
+
+def test_joined_and_outbound_redirects_respect_parent_caps(tmp_path: Path) -> None:
+    frontier = Frontier(tmp_path / "redir-caps.sqlite", max_joined_attempts=1, max_outbound_attempts=1)
+    try:
+        frontier.add("https://rj1.example.org/", depth=1, source="redirect:joined:a.example.org", priority=20)
+        frontier.add("https://rj2.example.org/", depth=1, source="redirect:joined:b.example.org", priority=20)
+        frontier.add("https://ro1.example.org/", depth=1, source="redirect:outbound:a.example.org", priority=50)
+        frontier.add("https://ro2.example.org/", depth=1, source="redirect:outbound:b.example.org", priority=50)
+        frontier.add("https://cat.example.org/", depth=0, source="catalog", priority=35)
+
+        claimed: list[str] = []
+        while batch := frontier.claim(4, max_pages_domain=1):
+            for page in batch:
+                claimed.append(page.source)
+                frontier.complete(page)
+
+        assert sum(s.startswith("redirect:joined:") for s in claimed) == 1
+        assert sum(s.startswith("redirect:outbound:") for s in claimed) == 1
+        assert "catalog" in claimed
+    finally:
+        frontier.close()

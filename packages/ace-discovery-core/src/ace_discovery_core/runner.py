@@ -57,6 +57,19 @@ class _Inspected:
     redirect_target: str | None = None
 
 
+def _redirect_source_and_priority(parent_source: str, parent_host: str) -> tuple[str, int]:
+    """Keep redirect priority bounded by its parent lead source."""
+    if parent_source.startswith(("outbound:", "redirect:outbound:")):
+        return f"redirect:outbound:{parent_host}", 40
+    if parent_source == "seed" or parent_source.startswith("redirect:seed:"):
+        return f"redirect:seed:{parent_host}", 55
+    if parent_source.startswith(("internal:", "redirect:internal:")):
+        return f"redirect:internal:{parent_host}", 60
+    if parent_source == "public-index" or parent_source.startswith("redirect:public-index:"):
+        return f"redirect:public-index:{parent_host}", 60
+    return f"redirect:{parent_host}", 35
+
+
 class CategoryCrawler:
     """Runs any CategoryProfile on top of the shared pinned-DNS engine."""
 
@@ -205,11 +218,12 @@ class CategoryCrawler:
         host = item.host
         if data.error:
             if data.redirect_target and item.depth < self.config.max_depth:
+                redirect_source, redirect_priority = _redirect_source_and_priority(item.source, host)
                 self.frontier.add(
                     data.redirect_target,
                     depth=item.depth + 1,
-                    source=f"redirect:{host}",
-                    priority=70,
+                    source=redirect_source,
+                    priority=redirect_priority,
                 )
             if data.error != "budget-exhausted":
                 self.frontier.clear_evidence(host, item.url)

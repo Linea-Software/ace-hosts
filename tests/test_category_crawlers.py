@@ -151,3 +151,18 @@ def test_cli_lists_registered_categories(capsys: object) -> None:
     del capsys
     assert set(PROFILES) == {"streaming", "ai-tools", "gambling"}
     assert cli_main(["--list-categories"]) == 0
+
+
+def test_category_redirect_inherits_parent_priority(tmp_path: Path) -> None:
+    from ace_discovery_core.runner import _redirect_source_and_priority  # pyright: ignore[reportPrivateUsage]
+
+    assert _redirect_source_and_priority("outbound:a.example.org", "b.example.org") == (
+        "redirect:outbound:b.example.org", 40,
+    )
+    assert _redirect_source_and_priority("seed", "s.example.org") == (
+        "redirect:seed:s.example.org", 55,
+    )
+    assert _redirect_source_and_priority("public-index", "dir.example.org") == (
+        "redirect:public-index:dir.example.org", 60,
+    )
+    del tmp_path

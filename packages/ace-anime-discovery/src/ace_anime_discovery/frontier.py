@@ -58,17 +58,34 @@ class CrawlPage:
 def _scheduler_source_class(source: str) -> str:
     if source == "verification-homepage":
         return "verification-homepage"
-    if source == "catalog":
+    if source == "catalog" or source.startswith("redirect:catalog:"):
         return "catalog"
-    if source == "joined-candidate":
+    if source == "joined-candidate" or source.startswith("redirect:joined:"):
         return "joined-candidate"
-    if source.startswith("brave-search:"):
+    if source.startswith("brave-search:") or source.startswith("redirect:brave-search:"):
         return "brave-search"
+    if source.startswith("outbound:") or source.startswith("redirect:outbound:"):
+        return "outbound"
     if source.startswith("redirect:"):
         return "redirect"
-    if source.startswith("outbound:"):
-        return "outbound"
     return "other"
+
+
+def redirect_source_and_priority(parent_source: str, parent_host: str) -> tuple[str, int]:
+    """Derive bounded redirect source classification and priority from its parent."""
+    if parent_source == "joined-candidate" or parent_source.startswith("redirect:joined:"):
+        return f"redirect:joined:{parent_host}", 20
+    if parent_source.startswith("outbound:") or parent_source.startswith("redirect:outbound:"):
+        return f"redirect:outbound:{parent_host}", 50
+    if parent_source == "catalog" or parent_source.startswith("redirect:catalog:"):
+        return f"redirect:catalog:{parent_host}", 35
+    if parent_source.startswith("brave-search:") or parent_source.startswith("redirect:brave-search:"):
+        return f"redirect:brave-search:{parent_host}", 75
+    if parent_source.startswith(("internal:", "sitemap:", "redirect:internal:")):
+        return f"redirect:internal:{parent_host}", 60
+    if parent_source == "verification-homepage":
+        return f"redirect:verification-homepage:{parent_host}", 80
+    return f"redirect:{parent_host}", 30
 
 
 def _retry_delay_seconds(error: str, attempts: int) -> float:
@@ -323,11 +340,11 @@ class Frontier:
         )
         source_sql = (
             "CASE WHEN source='verification-homepage' THEN 'verification-homepage' "
-            "WHEN source='catalog' THEN 'catalog' "
-            "WHEN source='joined-candidate' THEN 'joined-candidate' "
-            "WHEN source LIKE 'brave-search:%' THEN 'brave-search' "
+            "WHEN source='catalog' OR source LIKE 'redirect:catalog:%' THEN 'catalog' "
+            "WHEN source='joined-candidate' OR source LIKE 'redirect:joined:%' THEN 'joined-candidate' "
+            "WHEN source LIKE 'brave-search:%' OR source LIKE 'redirect:brave-search:%' THEN 'brave-search' "
+            "WHEN source LIKE 'outbound:%' OR source LIKE 'redirect:outbound:%' THEN 'outbound' "
             "WHEN source LIKE 'redirect:%' THEN 'redirect' "
-            "WHEN source LIKE 'outbound:%' THEN 'outbound' "
             "ELSE 'other' END"
         )
 
@@ -684,8 +701,16 @@ class Frontier:
         )
         if lane != 3 and not cursor[0] and source_class is None:
             extra_filter = (
-                (" AND f.source!='joined-candidate'" if exclude_joined else "")
-                + (" AND f.source NOT LIKE 'outbound:%'" if exclude_outbound else "")
+                (
+                    " AND f.source!='joined-candidate' AND f.source NOT LIKE 'redirect:joined:%'"
+                    if exclude_joined
+                    else ""
+                )
+                + (
+                    " AND f.source NOT LIKE 'outbound:%' AND f.source NOT LIKE 'redirect:outbound:%'"
+                    if exclude_outbound
+                    else ""
+                )
             )
             first = cast(
                 tuple[str, str, int, str, str, float] | None,
@@ -730,13 +755,13 @@ class Frontier:
         else:
             if exclude_joined:
                 base += (
-                    " AND f.source!='joined-candidate'"
+                    " AND f.source!='joined-candidate' AND f.source NOT LIKE 'redirect:joined:%'"
                     if lane == 3
                     else " AND s.source_class!='joined-candidate'"
                 )
             if exclude_outbound:
                 base += (
-                    " AND f.source NOT LIKE 'outbound:%'"
+                    " AND f.source NOT LIKE 'outbound:%' AND f.source NOT LIKE 'redirect:outbound:%'"
                     if lane == 3
                     else " AND s.source_class!='outbound'"
                 )
@@ -924,9 +949,9 @@ class Frontier:
                     break
                 url, host, depth, source, kind, due = candidate
                 chosen.append(CrawlPage(url, depth, source, kind))
-                if source == "joined-candidate":
+                if source == "joined-candidate" or source.startswith("redirect:joined:"):
                     self.joined_attempts_this_run += 1
-                elif source.startswith("outbound:"):
+                elif source.startswith("outbound:") or source.startswith("redirect:outbound:"):
                     self.outbound_attempts_this_run += 1
                 self.conn.execute(
                     "INSERT OR IGNORE INTO claimed_batch(host) VALUES(?)", (host,)

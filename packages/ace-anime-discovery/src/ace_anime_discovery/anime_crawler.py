@@ -43,6 +43,7 @@ from ace_anime_discovery.frontier import (
     Frontier,
     _DISCOVERY_SOURCE_CLASSES,  # pyright: ignore[reportPrivateUsage]
     _scheduler_source_class,  # pyright: ignore[reportPrivateUsage]
+    redirect_source_and_priority,
 )
 from ace_anime_discovery.html_extract import (
     EMPTY_PAGE_TITLE,
@@ -585,9 +586,10 @@ class WebCrawler:
                 if target and public_crawl_url(target):
                     target_host = urlsplit(target).hostname
                     if target_host and safe_hostname(target_host) and not self.frontier.is_skipped(target_host):
+                        redirect_source, redirect_priority = redirect_source_and_priority(page.source, host)
                         self.frontier.add(
                             target, depth=page.depth + 1,
-                            source="redirect:" + host, priority=85,
+                            source=redirect_source, priority=redirect_priority,
                         )
                         self.frontier.evidence(Evidence(
                             target_host, None, "unknown", (), "web-link", None,
