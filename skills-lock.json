@@ -1,89 +1,103 @@
 {
-  "version": 1,
   "skills": {
     "python-anti-patterns": {
-      "source": "wshobson/agents",
-      "sourceType": "github",
+      "commit": "bde04ee1a028563f31c3175e120285037569a438",
+      "computedHash": "9a98a1ddf7517582a43d9d27e3c84c3e3763791bb1f38926f1fe9bf49ad8e33a",
       "skillPath": "plugins/python-development/skills/python-anti-patterns/SKILL.md",
-      "computedHash": "6aad22ecbc1546927f2d2c6cac7ac793aa8256a6b47ded75d8c628c5fe491259"
+      "source": "wshobson/agents",
+      "sourceType": "github"
     },
     "python-code-style": {
-      "source": "wshobson/agents",
-      "sourceType": "github",
+      "commit": "bde04ee1a028563f31c3175e120285037569a438",
+      "computedHash": "ac7538b1ccb0e4b1cbcccfe883ff3d5e004e138af1b6830359a81a0400abc71c",
       "skillPath": "plugins/python-development/skills/python-code-style/SKILL.md",
-      "computedHash": "c375dffa8d94962e10193079af1527b149f43b68d60043830d89cbce1228cec7"
+      "source": "wshobson/agents",
+      "sourceType": "github"
     },
     "python-configuration": {
-      "source": "wshobson/agents",
-      "sourceType": "github",
+      "commit": "bde04ee1a028563f31c3175e120285037569a438",
+      "computedHash": "ecc7b745bf5169e8ca9c34c336a03caf28ed2ef017bb17cedb0d0248988c6b1c",
       "skillPath": "plugins/python-development/skills/python-configuration/SKILL.md",
-      "computedHash": "ef7a247041c495f7166645f35cb004e8ed5736ba6a844496dee4c09785bda336"
+      "source": "wshobson/agents",
+      "sourceType": "github"
     },
     "python-design-patterns": {
-      "source": "wshobson/agents",
-      "sourceType": "github",
+      "commit": "bde04ee1a028563f31c3175e120285037569a438",
+      "computedHash": "bb31c26764cb2bf8f19955e1610e8102509cb1569e1575a413ffb3ada23a3c16",
       "skillPath": "plugins/python-development/skills/python-design-patterns/SKILL.md",
-      "computedHash": "a8f1eebda28a169f366da393b6a2f836583022b4ca3f2c330eabde1e5cccb08b"
+      "source": "wshobson/agents",
+      "sourceType": "github"
     },
     "python-error-handling": {
-      "source": "wshobson/agents",
-      "sourceType": "github",
+      "commit": "bde04ee1a028563f31c3175e120285037569a438",
+      "computedHash": "1f1da6dd6e89c36d28660728512bcb93b17d4f210ddfa727e1b519147fea20b9",
       "skillPath": "plugins/python-development/skills/python-error-handling/SKILL.md",
-      "computedHash": "f584c575cae258110b6ab249fdce5301eed101d7001caa21510c99fb36f23e9c"
+      "source": "wshobson/agents",
+      "sourceType": "github"
     },
     "python-observability": {
-      "source": "wshobson/agents",
-      "sourceType": "github",
+      "commit": "bde04ee1a028563f31c3175e120285037569a438",
+      "computedHash": "1b8c7781322aed606f23cf002d3d6b3b4e6c831c491cd1c029cd8a14b70f0c4e",
       "skillPath": "plugins/python-development/skills/python-observability/SKILL.md",
-      "computedHash": "08bae7ce0b5bfccb6c882345969d0e7cd87ff5b72f14f65a6b2ace019189076f"
+      "source": "wshobson/agents",
+      "sourceType": "github"
     },
     "python-packaging": {
-      "source": "wshobson/agents",
-      "sourceType": "github",
+      "commit": "bde04ee1a028563f31c3175e120285037569a438",
+      "computedHash": "4e9803c12a046de6aebda1ce337779affb69fb9cc9233fee8c944c3659ae2b0a",
       "skillPath": "plugins/python-development/skills/python-packaging/SKILL.md",
-      "computedHash": "fc965e2a01acacc162c8ee2a734f2dc6d91046017979cae580f699465408d2ad"
+      "source": "wshobson/agents",
+      "sourceType": "github"
     },
     "python-performance-optimization": {
-      "source": "wshobson/agents",
-      "sourceType": "github",
+      "commit": "bde04ee1a028563f31c3175e120285037569a438",
+      "computedHash": "81a1369058d4089e208104bbfc384cd73eb6b62d654bda87cf33cb97ea296ccd",
       "skillPath": "plugins/python-development/skills/python-performance-optimization/SKILL.md",
-      "computedHash": "393407ad12fa7c847db0e77935783908f394b883efc05442e886ad70f9fa34f5"
+      "source": "wshobson/agents",
+      "sourceType": "github"
     },
     "python-project-structure": {
-      "source": "wshobson/agents",
-      "sourceType": "github",
+      "commit": "bde04ee1a028563f31c3175e120285037569a438",
+      "computedHash": "b7d35eb6783ddf2a99c130dc570e47341fd78749024382a6f74d146024404918",
       "skillPath": "plugins/python-development/skills/python-project-structure/SKILL.md",
-      "computedHash": "a9c8b41e1a906a59d574c34e889d655c5dcc5137d13528ba02e5da3943d87f5b"
+      "source": "wshobson/agents",
+      "sourceType": "github"
     },
     "python-resilience": {
-      "source": "wshobson/agents",
-      "sourceType": "github",
+      "commit": "bde04ee1a028563f31c3175e120285037569a438",
+      "computedHash": "ca23b9a771929ad20e2ff59df7d39b5439789efc09ac70ef20db5de79c1d57f2",
       "skillPath": "plugins/python-development/skills/python-resilience/SKILL.md",
-      "computedHash": "5141bd0eb323ea160151895db8a3c3cd5ab96a5188f05f671407d75585c2ec63"
+      "source": "wshobson/agents",
+      "sourceType": "github"
     },
     "python-resource-management": {
-      "source": "wshobson/agents",
-      "sourceType": "github",
+      "commit": "bde04ee1a028563f31c3175e120285037569a438",
+      "computedHash": "beb4a78c6a5a4e9f43891fa37debcdf9a883cadec4a43c903fef60727c9f57ab",
       "skillPath": "plugins/python-development/skills/python-resource-management/SKILL.md",
-      "computedHash": "c6d65e3189acde73125dda679a1defbbbe455695579960121b59442737b818a8"
+      "source": "wshobson/agents",
+      "sourceType": "github"
     },
     "python-testing-patterns": {
-      "source": "wshobson/agents",
-      "sourceType": "github",
+      "commit": "bde04ee1a028563f31c3175e120285037569a438",
+      "computedHash": "8113c05a831d4872c9294b0df26a335c09af423ee2e23d8b9b6817b300d96796",
       "skillPath": "plugins/python-development/skills/python-testing-patterns/SKILL.md",
-      "computedHash": "f4de9bdbf2db1c1f8e8211e6af463ad49956f15aa604e2f08ae716c71e71f64b"
+      "source": "wshobson/agents",
+      "sourceType": "github"
     },
     "python-type-safety": {
-      "source": "wshobson/agents",
-      "sourceType": "github",
+      "commit": "bde04ee1a028563f31c3175e120285037569a438",
+      "computedHash": "f993e4c721397568ebfa3f40693c768470c10bf5966fc0aa071925eaa3b61918",
       "skillPath": "plugins/python-development/skills/python-type-safety/SKILL.md",
-      "computedHash": "6162b7a7f1c86888a818833eb4801e348a85fc59a5f15125542ae2d89db67b5a"
+      "source": "wshobson/agents",
+      "sourceType": "github"
     },
     "uv-package-manager": {
-      "source": "wshobson/agents",
-      "sourceType": "github",
+      "commit": "bde04ee1a028563f31c3175e120285037569a438",
+      "computedHash": "adecd8faec01ee261801680942c6a97159d73c3ae9f355568cf9426edc61c1c3",
       "skillPath": "plugins/python-development/skills/uv-package-manager/SKILL.md",
-      "computedHash": "9bfea04ad05ccf7ac25924ffb96a5e7bc01ecfd8753a5904ac2956ef7584e9a5"
+      "source": "wshobson/agents",
+      "sourceType": "github"
     }
-  }
+  },
+  "version": 2
 }
