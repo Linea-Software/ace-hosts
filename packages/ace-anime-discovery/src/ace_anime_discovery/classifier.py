@@ -9,7 +9,7 @@ from urllib.parse import urlsplit
 
 from ace_anime_discovery import utils
 from ace_anime_discovery.anime_diagnostics import summarize_candidates
-from ace_anime_discovery.anime_run_report import finalize_run_report
+from ace_anime_discovery.anime_run_report import finalize_run_report, render_run_report_markdown
 from ace_anime_discovery.taxonomy import (
     CONTENT_TYPES,
     Evidence,
@@ -332,12 +332,18 @@ def build_discovery(
             if isinstance(current_run, dict) else None
         )
         if isinstance(run_report, str):
+            report_path = Path(run_report)
             finalize_run_report(
-                Path(run_report),
+                report_path,
                 run_id=current_id if isinstance(current_id, str) else None,
                 summary=summary, report=report, rows=ledger,
                 decisions=decisions, run_sources=run_sources,
                 status="manual_review_required" if growth_guard_triggered else "complete",
+            )
+            markdown_report = render_run_report_markdown(report_path)
+            utils.atomic_write_lines(
+                report_path.with_suffix(".md"),
+                markdown_report.splitlines(),
             )
     if growth_guard_triggered:
         raise ValueError("anomalous discovery growth: manual review required")

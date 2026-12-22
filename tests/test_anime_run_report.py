@@ -444,3 +444,86 @@ def test_news_and_merchandise_cannot_qualify_from_fetched_pages(tmp_path: Path) 
         }
         assert "CONTENT_EDITORIAL_PAGE_V1" in signals
         assert "CONTENT_COMMERCE_PAGE_V1" in signals
+
+
+def test_compaction_analytics_views_and_markdown_report(tmp_path: Path) -> None:
+    from ace_anime_discovery.anime_run_report import RunReport, render_run_report_markdown
+
+    output = tmp_path / "report.sqlite"
+    report = RunReport(output, "run-compact")
+    report.record_http("near.example.org", "page", status_code=200, latency_ms=250, attempt=1)
+    report.record_http("dead.example.org", "robots", error_code="gaierror", latency_ms=50, attempt=1)
+    report.record_page(
+        "near.example.org", "catalog", "content", "content_verified",
+        reason_codes=("CONTENT_VERIFIED_READER_V1",),
+    )
+    report.record_page(
+        "near.example.org", "catalog", "content", "content_checked",
+        reason_codes=("CONTENT_INSUFFICIENT_CONTENT_EVIDENCE_V1",),
+    )
+    report.record_page("dead.example.org", "joined-candidate", "homepage", "robots-dns-error")
+    report.close()
+
+    rows: list[dict[str, object]] = [
+        {
+            "hostname": "near.example.org",
+            "status": "review",
+            "review_eligible": False,
+            "independent_families": 1,
+            "joined": False,
+            "onsite_content_pages": 1,
+            "onsite_distinct_titles": 1,
+            "verification_method": "unverified-lead",
+            "evidence": ["site-internal-page:verified-content-page"],
+            "repositories": ["aidoku", "site-internal-page"],
+        },
+        {
+            "hostname": "weak.example.org",
+            "status": "review",
+            "review_eligible": False,
+            "independent_families": 0,
+            "joined": True,
+            "onsite_content_pages": 0,
+            "onsite_distinct_titles": 0,
+            "eligibility_paths": [
+                {"path_code": "web-original", "qualified": False, "path_gaps": ["topical_homepage"], "required_checks": []},
+            ],
+            "evidence": ["joined-candidate:domain"],
+            "repositories": ["joined-candidate"],
+        },
+    ]
+    diagnostics, decisions = summarize_candidates(rows, run_host_sources={"near.example.org": ["catalog"]})
+    finalize_run_report(
+        output,
+        run_id="run-compact",
+        summary={"candidate_domains": 2},
+        report={
+            "current_run": {"duration_seconds": 10.0, "requests": 2, "request_budget": 100, "funnel": {"attempted_hosts": 2}},
+            "lifetime_state": {"urls_discovered": 10},
+            "diagnostics": diagnostics,
+        },
+        rows=rows,
+        decisions=decisions,
+        run_sources={"near.example.org": ["catalog"]},
+        compact_weak_leads=True,
+    )
+
+    with sqlite3.connect(output) as db:
+        hosts = {r[0] for r in cast(list[tuple[str]], db.execute("SELECT hostname FROM candidates").fetchall())}
+        assert hosts == {"near.example.org"}
+        assert db.execute("SELECT value FROM run_metrics WHERE scope='candidate_snapshot' AND metric='candidates'").fetchone()[0] == 2
+        assert db.execute("SELECT value FROM run_metrics WHERE scope='candidate_snapshot' AND metric='compacted_weak_leads'").fetchone()[0] == 1
+        assert db.execute("SELECT COUNT(*) FROM v_latency_by_phase").fetchone()[0] == 2
+        assert db.execute("SELECT COUNT(*) FROM v_content_verified_types").fetchone()[0] == 1
+        assert db.execute("SELECT COUNT(*) FROM v_content_rejection_reasons").fetchone()[0] == 1
+        assert db.execute("SELECT COUNT(*) FROM v_robots_breakdown").fetchone()[0] == 1
+        assert db.execute("SELECT hostname FROM v_near_miss_candidates").fetchone()[0] == "near.example.org"
+        assert db.execute("SELECT COUNT(*) FROM v_host_run_summary").fetchone()[0] == 2
+
+    md = render_run_report_markdown(output)
+    assert "# Crawler Run Report" in md
+    assert "## HTTP Performance by Phase" in md
+    assert "## Source Yield (Current Run)" in md
+    assert "## Content Verification Breakdown" in md
+    assert "## Top Near-Miss Candidates" in md
+    assert "near.example.org" in md

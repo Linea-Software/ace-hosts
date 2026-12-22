@@ -100,6 +100,79 @@ CREATE TABLE run_metrics (
 );
 """
 
+_ANALYTICS_VIEWS = """
+CREATE VIEW IF NOT EXISTS v_latency_by_phase AS
+SELECT
+    phase,
+    COUNT(*) AS requests,
+    ROUND(AVG(latency_ms), 1) AS avg_ms,
+    MIN(latency_ms) AS min_ms,
+    MAX(latency_ms) AS max_ms,
+    ROUND(SUM(latency_ms) / 1000.0, 2) AS total_s,
+    SUM(CASE WHEN failure_code IS NOT NULL THEN 1 ELSE 0 END) AS error_count,
+    ROUND(100.0 * SUM(CASE WHEN failure_code IS NOT NULL THEN 1 ELSE 0 END) / MAX(COUNT(*), 1), 1) AS error_rate_pct
+FROM http_requests
+GROUP BY phase
+ORDER BY total_s DESC;
+
+CREATE VIEW IF NOT EXISTS v_content_verified_types AS
+SELECT reason_codes_json, COUNT(*) AS count
+FROM page_events
+WHERE page_type = 'content' AND outcome = 'content_verified'
+GROUP BY reason_codes_json
+ORDER BY count DESC;
+
+CREATE VIEW IF NOT EXISTS v_content_rejection_reasons AS
+SELECT reason_codes_json, COUNT(*) AS count
+FROM page_events
+WHERE page_type = 'content' AND outcome = 'content_checked'
+GROUP BY reason_codes_json
+ORDER BY count DESC;
+
+CREATE VIEW IF NOT EXISTS v_robots_breakdown AS
+SELECT outcome, COUNT(*) AS count
+FROM page_events
+WHERE outcome LIKE 'robots%'
+GROUP BY outcome
+ORDER BY count DESC;
+
+CREATE VIEW IF NOT EXISTS v_near_miss_candidates AS
+SELECT
+    hostname,
+    status,
+    json_extract(data_json, '$.independent_families') AS independent_families,
+    json_extract(data_json, '$.onsite_content_pages') AS onsite_content_pages,
+    json_extract(data_json, '$.onsite_distinct_titles') AS onsite_distinct_titles,
+    json_extract(data_json, '$.verification_method') AS verification_method,
+    json_extract(data_json, '$.categories') AS categories
+FROM candidates
+WHERE review_eligible = 0
+  AND status NOT IN ('pro', 'validated-candidate', 'excluded')
+  AND (
+      COALESCE(json_extract(data_json, '$.independent_families'), 0) >= 1
+      OR COALESCE(json_extract(data_json, '$.onsite_content_pages'), 0) >= 1
+      OR json_extract(data_json, '$.verification_method') = 'website-observed'
+  )
+ORDER BY
+    COALESCE(json_extract(data_json, '$.onsite_content_pages'), 0) DESC,
+    COALESCE(json_extract(data_json, '$.independent_families'), 0) DESC,
+    hostname;
+
+CREATE VIEW IF NOT EXISTS v_host_run_summary AS
+SELECT
+    h.hostname,
+    COUNT(DISTINCT h.id) AS http_requests,
+    SUM(CASE WHEN h.failure_code IS NOT NULL THEN 1 ELSE 0 END) AS http_errors,
+    ROUND(AVG(h.latency_ms), 1) AS avg_ms,
+    c.decision_code,
+    c.qualification_path,
+    c.review_eligible
+FROM http_requests h
+LEFT JOIN candidates c ON c.hostname = h.hostname
+GROUP BY h.hostname
+ORDER BY http_requests DESC, h.hostname;
+"""
+
 # All newly introduced codes use a stable suffix for downstream queries.
 _SIGNAL_CODE = re.compile(r"^[A-Z][A-Z0-9_]{0,63}_V1$")
 
@@ -262,6 +335,7 @@ class RunReport:
             path, check_same_thread=False,
         )
         self.connection.executescript(_SCHEMA)
+        self.connection.executescript(_ANALYTICS_VIEWS)
         self.put_metadata("schema_version", SCHEMA_VERSION)
         self.put_metadata("run_id", run_id)
         self.put_metadata("started_at_unix", time.time())
@@ -327,16 +401,24 @@ def finalize_run_report(path: Path, *,
                         rows: list[dict[str, object]],
                         decisions: list[dict[str, object]],
                         run_sources: dict[str, list[str]] | None,
-                        status: str = "complete") -> None:
+                        status: str = "complete",
+                        compact_weak_leads: bool | None = None) -> None:
     """Enrich the existing artifact with all review decisions and metrics.
 
     If the crawler had an early failure the artifact remains available with
     the events already persisted; this function runs only after classification.
+    When ``compact_weak_leads`` is enabled (or auto-enabled above 1,000 rows),
+    untouched leads with no independent or on-site evidence are omitted from
+    the per-row tables while exact totals stay in metadata and run_metrics.
     """
     if not path.is_file():
         raise ValueError(f"missing run report database: {path}")
+    should_compact = len(rows) > 1000 if compact_weak_leads is None else compact_weak_leads
+    touched_hosts = set(run_sources or {})
+    compacted_weak_leads = 0
     with sqlite3.connect(path) as db:
         db.execute("PRAGMA foreign_keys=ON")
+        db.executescript(_ANALYTICS_VIEWS)
         current_id = cast(
             tuple[str] | None, db.execute(
                 "SELECT value_json FROM metadata WHERE key='run_id'"
@@ -359,6 +441,19 @@ def finalize_run_report(path: Path, *,
             if not isinstance(host, str):
                 continue
             detail = decisions_by_host.get(host, {})
+            gaps = detail.get("missing_evidence", [])
+            decision = str(detail.get("code", "unknown"))
+            is_weak_untouched = (
+                should_compact
+                and host not in touched_hosts
+                and decision == "insufficient_verification"
+                and detail.get("review_eligible") is not True
+                and isinstance(gaps, list)
+                and gaps == ["no_independent_or_onsite_evidence"]
+            )
+            if is_weak_untouched:
+                compacted_weak_leads += 1
+                continue
             # Deliberately omit origin URLs, query strings and untrusted page
             # text. Keep the structured signals needed to study classifications.
             allow = (
@@ -369,7 +464,6 @@ def finalize_run_report(path: Path, *,
                 "eligibility_path",
             )
             normalized = {key: row[key] for key in allow if key in row}
-            decision = str(detail.get("code", "unknown"))
             path_value = row.get("eligibility_path")
             qualified_path = (path_value if isinstance(path_value, str)
                               and len(path_value) <= 80 else "")
@@ -394,7 +488,6 @@ def finalize_run_report(path: Path, *,
                     ((host, path_code, check_code, int(passed), 1)
                      for check_code, passed in checks.items()),
                 )
-            gaps = detail.get("missing_evidence", [])
             if isinstance(gaps, list):
                 for gap in cast(list[object], gaps):
                     if isinstance(gap, str):
@@ -454,6 +547,7 @@ def finalize_run_report(path: Path, *,
         }
         diagnostics["promising_missing_homepage"] = homepage_checks
         diagnostics["topical_homepages_without_content_inspection"] = len(topical - internal)
+        diagnostics["compacted_weak_leads"] = compacted_weak_leads
         raw_yields = diagnostics.get("source_yield_current_run")
         yields = (cast(dict[str, object], raw_yields)
                   if isinstance(raw_yields, dict) else {})
@@ -498,6 +592,7 @@ def finalize_run_report(path: Path, *,
                              "request_budget": current_data.get("request_budget")}),
             ("lifetime_state", lifetime),
             ("candidate_snapshot", {"candidates": len(rows),
+                                    "compacted_weak_leads": compacted_weak_leads,
                                     "review_eligible": sum(
                                         d.get("review_eligible") is True for d in decisions
                                     )}),
@@ -532,3 +627,240 @@ def finalize_run_report(path: Path, *,
                 + "ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",
                 (key, json.dumps(value, ensure_ascii=False, sort_keys=True)),
             )
+
+
+def _read_meta(db: sqlite3.Connection, key: str) -> dict[str, object]:
+    row = cast(
+        tuple[str] | None,
+        db.execute("SELECT value_json FROM metadata WHERE key=?", (key,)).fetchone(),
+    )
+    if row is None:
+        return {}
+    parsed = cast(object, json.loads(row[0]))
+    return cast(dict[str, object], parsed) if isinstance(parsed, dict) else {}
+
+
+def _as_int(value: object, default: int = 0) -> int:
+    return value if type(value) is int else default
+
+
+def _as_float(value: object, default: float = 0.0) -> float:
+    return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else default
+
+
+def render_run_report_markdown(path: Path) -> str:
+    """Render a privacy-conscious Markdown analytics summary from crawl-report.sqlite."""
+    size_mib = path.stat().st_size / (1024 * 1024)
+    db = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    try:
+        current = _read_meta(db, "current_run")
+        snapshot = _read_meta(db, "candidate_snapshot")
+        lifetime = _read_meta(db, "lifetime_state")
+        raw_funnel = current.get("funnel")
+        funnel = cast(dict[str, object], raw_funnel) if isinstance(raw_funnel, dict) else {}
+        duration_s = _as_float(current.get("duration_seconds"))
+        requests = _as_int(current.get("requests"))
+        budget = _as_int(current.get("request_budget"))
+        req_per_s = requests / duration_s if duration_s > 0 else 0.0
+
+        phase_rows = cast(
+            list[tuple[str, int, float, int, int, float, int, float]],
+            db.execute(
+                "SELECT phase, COUNT(*), ROUND(AVG(latency_ms), 1), MIN(latency_ms), "
+                + "MAX(latency_ms), ROUND(SUM(latency_ms) / 1000.0, 2), "
+                + "SUM(CASE WHEN failure_code IS NOT NULL THEN 1 ELSE 0 END), "
+                + "ROUND(100.0 * SUM(CASE WHEN failure_code IS NOT NULL THEN 1 ELSE 0 END) / MAX(COUNT(*), 1), 1) "
+                + "FROM http_requests GROUP BY phase ORDER BY SUM(latency_ms) DESC"
+            ).fetchall(),
+        )
+        total_http_s = sum(row[5] for row in phase_rows)
+        parallelism = total_http_s / duration_s if duration_s > 0 else 0.0
+
+        verified_rows = cast(
+            list[tuple[str, int]],
+            db.execute(
+                "SELECT reason_codes_json, COUNT(*) FROM page_events "
+                + "WHERE page_type='content' AND outcome='content_verified' "
+                + "GROUP BY reason_codes_json ORDER BY COUNT(*) DESC"
+            ).fetchall(),
+        )
+        rejected_rows = cast(
+            list[tuple[str, int]],
+            db.execute(
+                "SELECT reason_codes_json, COUNT(*) FROM page_events "
+                + "WHERE page_type='content' AND outcome='content_checked' "
+                + "GROUP BY reason_codes_json ORDER BY COUNT(*) DESC LIMIT 12"
+            ).fetchall(),
+        )
+        robots_rows = cast(
+            list[tuple[str, int]],
+            db.execute(
+                "SELECT outcome, COUNT(*) FROM page_events "
+                + "WHERE outcome LIKE 'robots%' GROUP BY outcome ORDER BY COUNT(*) DESC LIMIT 10"
+            ).fetchall(),
+        )
+        yield_rows = cast(
+            list[tuple[str, int, int, int, int]],
+            db.execute(
+                "SELECT source, attempted_hosts, candidate_hosts_in_ledger, "
+                + "review_eligible_hosts, newly_verified_hosts "
+                + "FROM source_yield ORDER BY attempted_hosts DESC"
+            ).fetchall(),
+        )
+        path_rows = cast(
+            list[tuple[str, int]],
+            db.execute(
+                "SELECT qualification_path, COUNT(*) FROM candidates "
+                + "WHERE review_eligible=1 GROUP BY qualification_path ORDER BY COUNT(*) DESC"
+            ).fetchall(),
+        )
+        near_miss_rows = cast(
+            list[tuple[str, int, int, int, str]],
+            db.execute(
+                "SELECT hostname, "
+                + "COALESCE(json_extract(data_json, '$.independent_families'), 0), "
+                + "COALESCE(json_extract(data_json, '$.onsite_content_pages'), 0), "
+                + "COALESCE(json_extract(data_json, '$.onsite_distinct_titles'), 0), "
+                + "COALESCE(json_extract(data_json, '$.verification_method'), '') "
+                + "FROM candidates "
+                + "WHERE review_eligible=0 AND status NOT IN ('pro','validated-candidate','excluded') "
+                + "AND (COALESCE(json_extract(data_json, '$.onsite_content_pages'), 0) >= 1 "
+                + "OR COALESCE(json_extract(data_json, '$.independent_families'), 0) >= 1) "
+                + "ORDER BY COALESCE(json_extract(data_json, '$.onsite_content_pages'), 0) DESC, "
+                + "COALESCE(json_extract(data_json, '$.independent_families'), 0) DESC, hostname "
+                + "LIMIT 15"
+            ).fetchall(),
+        )
+        total_verified = sum(cnt for _, cnt in verified_rows)
+        total_rejected = sum(cnt for _, cnt in rejected_rows)
+        total_content = total_verified + total_rejected
+        verify_rate = (100.0 * total_verified / total_content) if total_content else 0.0
+
+        lines: list[str] = [
+            "# Crawler Run Report",
+            "",
+            f"- **Report DB size:** {size_mib:.2f} MiB",
+            f"- **Duration:** {duration_s:.2f} s",
+            f"- **Requests:** {requests} / {budget} ({req_per_s:.2f} req/s)",
+            f"- **Sum of HTTP latency:** {total_http_s:.1f} s (effective parallelism: **{parallelism:.2f}x**)",
+            f"- **Content verification rate:** {total_verified} / {total_content} (**{verify_rate:.1f}%**)",
+            f"- **Snapshot candidates:** {_as_int(snapshot.get('snapshot_candidates'))} "
+            + f"(compacted weak leads: {_as_int(snapshot.get('compacted_weak_leads'))})",
+            f"- **Lifetime frontier:** discovered={_as_int(lifetime.get('urls_discovered'))}, "
+            + f"crawled={_as_int(lifetime.get('urls_crawled'))}, "
+            + f"failed={_as_int(lifetime.get('urls_failed'))}, "
+            + f"pending={_as_int(lifetime.get('urls_pending'))}",
+            "",
+            "## Current-Run Funnel",
+            "",
+            "| Stage | Hosts |",
+            "| --- | ---: |",
+            f"| Queued | {_as_int(funnel.get('queued_hosts'))} |",
+            f"| Attempted | {_as_int(funnel.get('attempted_hosts'))} |",
+            f"| HTML Homepages | {_as_int(funnel.get('html_homepage_hosts'))} |",
+            f"| Topical Homepages | {_as_int(funnel.get('topical_homepage_hosts'))} |",
+            f"| Verified Content Hosts | {_as_int(funnel.get('content_page_hosts_verified'))} |",
+            "",
+            "## HTTP Performance by Phase",
+            "",
+            "| Phase | Requests | Avg (ms) | Min (ms) | Max (ms) | Total (s) | Errors | Error % |",
+            "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        ]
+        for phase, n, avg_ms, min_ms, max_ms, total_s, errs, err_pct in phase_rows:
+            lines.append(
+                f"| {phase} | {n} | {avg_ms:.1f} | {min_ms} | {max_ms} | {total_s:.2f} | {errs} | {err_pct:.1f}% |"
+            )
+
+        lines.extend([
+            "",
+            "## Source Yield (Current Run)",
+            "",
+            "| Source | Attempted | In Ledger | Review Eligible | Newly Verified | Yield % |",
+            "| --- | ---: | ---: | ---: | ---: | ---: |",
+        ])
+        for source, attempted, ledger_cnt, eligible_cnt, newly in yield_rows:
+            ypct = (100.0 * newly / attempted) if attempted else 0.0
+            lines.append(
+                f"| {source} | {attempted} | {ledger_cnt} | {eligible_cnt} | {newly} | {ypct:.1f}% |"
+            )
+
+        lines.extend([
+            "",
+            "## Review-Eligible Paths (Snapshot)",
+            "",
+            "| Qualification Path | Hosts |",
+            "| --- | ---: |",
+        ])
+        for qpath, cnt in path_rows:
+            lines.append(f"| {qpath} | {cnt} |")
+
+        lines.extend([
+            "",
+            "## Content Verification Breakdown",
+            "",
+            "### Verified Types",
+            "",
+            "| Reason Codes | Count |",
+            "| --- | ---: |",
+        ])
+        for codes, cnt in verified_rows:
+            lines.append(f"| `{codes}` | {cnt} |")
+
+        lines.extend([
+            "",
+            "### Top Rejection Reasons",
+            "",
+            "| Reason Codes | Count |",
+            "| --- | ---: |",
+        ])
+        for codes, cnt in rejected_rows:
+            lines.append(f"| `{codes}` | {cnt} |")
+
+        if robots_rows:
+            lines.extend([
+                "",
+                "## Robots.txt Outcomes",
+                "",
+                "| Outcome | Count |",
+                "| --- | ---: |",
+            ])
+            for outcome, cnt in robots_rows:
+                lines.append(f"| {outcome} | {cnt} |")
+
+        if near_miss_rows:
+            lines.extend([
+                "",
+                "## Top Near-Miss Candidates",
+                "",
+                "| Hostname | Catalog Families | Verified Pages | Distinct Titles | Method |",
+                "| --- | ---: | ---: | ---: | --- |",
+            ])
+            for host, fam, pgs, titles, method in near_miss_rows:
+                lines.append(f"| {host} | {fam} | {pgs} | {titles} | {method} |")
+
+        lines.append("")
+        return "\n".join(lines)
+    finally:
+        db.close()
+
+
+def _cli(argv: list[str] | None = None) -> int:
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Render a Markdown summary from crawl-report.sqlite.")
+    parser.add_argument("report_db", type=Path, help="Path to crawl-report.sqlite")
+    parser.add_argument("--out", type=Path, help="Optional output Markdown file path")
+    args = parser.parse_args(argv)
+    report_path = cast(Path, args.report_db)
+    out_path = cast(Path | None, args.out)
+    markdown = render_run_report_markdown(report_path)
+    if out_path is not None:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(markdown, encoding="utf-8")
+    else:
+        print(markdown)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(_cli())
