@@ -21,6 +21,7 @@ from ace_discovery_core.runner import (
 
 from ace_category_crawlers.ai_tools import AI_TOOLS_PROFILE
 from ace_category_crawlers.gambling import GAMBLING_PROFILE
+from ace_category_crawlers.report import render_category_report_markdown, write_category_report
 from ace_category_crawlers.streaming import STREAMING_PROFILE
 
 PROFILES: dict[str, CategoryProfile] = {
@@ -135,6 +136,12 @@ def main(argv: list[str] | None = None) -> int:
         ),
     )
     atomic_write_lines(output_dir / "summary.json", [json.dumps(stats, sort_keys=True)])
+    report_path = output_dir / "crawl-report.sqlite"
+    write_category_report(report_path, candidates=candidates, stats=stats)
+    atomic_write_lines(
+        output_dir / "report.md",
+        render_category_report_markdown(report_path).splitlines(),
+    )
     if args.propose:
         proposed = propose_category_seeds(
             candidates,
