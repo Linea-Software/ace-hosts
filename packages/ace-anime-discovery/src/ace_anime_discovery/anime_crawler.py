@@ -12,7 +12,6 @@ import hashlib
 import http.client
 import json
 import logging
-import socket
 import ssl
 import threading
 import time
@@ -25,7 +24,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
 from urllib.parse import quote, unquote, urljoin, urlsplit
-from urllib.robotparser import RobotFileParser
+
+from ace_discovery_core.robots import RobotsCache
 
 from ace_anime_discovery.anime_browser import BrowserRenderer
 from ace_anime_discovery.anime_content_verification import (
@@ -189,15 +189,18 @@ class WebCrawler:
         else:
             self._http_client = None
             self.fetch = fetch
-        self._robots: dict[str, RobotFileParser | None] = {}
-        self._robots_missing: set[str] = set()
-        self._robots_failures: dict[str, str] = {}
-        self._robots_redirects: dict[str, str] = {}
-        self._robots_lock: threading.Lock = threading.Lock()
-        self._robots_guards: dict[str, threading.Lock] = {}
         self._last_host: dict[str, float] = {}
         self._host_delay: dict[str, float] = {}
         self._host_lock: threading.Lock = threading.Lock()
+        self._robots_cache: RobotsCache = RobotsCache(
+            default_delay=config.delay,
+            max_seconds=config.max_seconds,
+            agent=AGENT,
+            on_delay=self._set_host_delay,
+        )
+        self._robots_missing: set[str] = self._robots_cache.missing
+        self._robots_failures: dict[str, str] = self._robots_cache.failures
+        self._robots_redirects: dict[str, str] = self._robots_cache.redirects
         self.retries: int = 0
         self.errors: Counter[str] = Counter()
         self.browser_rendered: int = 0
@@ -423,120 +426,12 @@ class WebCrawler:
                     ssl.SSLError, json.JSONDecodeError) as error:
                 self.errors[type(error).__name__] += 1
 
+    def _set_host_delay(self, host: str, delay: float) -> None:
+        with self._host_lock:
+            self._host_delay[host] = delay
+
     def _allowed(self, url: str) -> bool:
-        if not public_crawl_url(url):
-            return False
-        host = urlsplit(url).hostname
-        if host is None:
-            return False
-        with self._robots_lock:
-            guard = self._robots_guards.setdefault(host, threading.Lock())
-        with guard:
-            if host in self._robots_failures:
-                return False
-            if host not in self._robots:
-                robots_url = "https://" + host + "/robots.txt"
-                try:
-                    response = self._request(robots_url, max_bytes=MAX_ROBOTS)
-                    seen_robots = {robots_url}
-                    for _ in range(2):
-                        if response.status not in (301, 302, 303, 307, 308) or not response.location:
-                            break
-                        target = normalize_url(urljoin(robots_url, response.location))
-                        if not target:
-                            break
-                        target_host = urlsplit(target).hostname
-                        if target_host != host:
-                            # Cross-host robots redirects remain fail-closed for this
-                            # host, while queuing the safe target as a fresh lead.
-                            candidate = f"https://{target_host}/" if target_host else ""
-                            if (target_host and safe_hostname(target_host)
-                                    and public_crawl_url(candidate)):
-                                self._robots_redirects[host] = candidate
-                            break
-                        target_parts = urlsplit(target)
-                        robots_path_ok = (
-                            target_parts.path.casefold().endswith("/robots.txt")
-                            and not target_parts.query
-                            and public_crawl_url(
-                                f"https://{target_host}{target_parts.path.rsplit('/', 1)[0]}/"
-                            )
-                        )
-                        if target in seen_robots or not (public_crawl_url(target) or robots_path_ok):
-                            break
-                        seen_robots.add(target)
-                        robots_url = target
-                        response = self._request(robots_url, max_bytes=MAX_ROBOTS)
-                    if response.status in (401, 403):
-                        self._robots_failures[host] = "robots-access-denied"
-                        return False
-                    if response.status == 429:
-                        self._robots_failures[host] = "robots-rate-limited"
-                        return False
-                    if response.status >= 500:
-                        self._robots_failures[host] = "robots-temporary-error"
-                        return False
-                    parser: RobotFileParser | None = None
-                    response_start = response.body[:512].lower()
-                    html_response = (
-                        "html" in response.content_type.lower()
-                        or b"<html" in response_start
-                        or b"<!doctype html" in response_start
-                    )
-                    soft_missing = (
-                        response.status == 200
-                        and html_response
-                        and b"user-agent:" not in response.body.lower()
-                        and missing_robots_html(response.body)
-                    )
-                    if response.status in (404, 410) or soft_missing:
-                        self._robots_missing.add(host)
-                        logger.debug(
-                            "robots absent: host=%s status=%d; public HTML paths only",
-                            host, response.status,
-                        )
-                    elif response.status == 200:
-                        if ("html" in response.content_type.lower()
-                                or b"<html" in response.body[:512].lower()):
-                            self._robots_failures[host] = "robots-invalid-content"
-                            return False
-                        parser = RobotFileParser()
-                        parser.parse(response.body.decode("utf-8", "replace").splitlines())
-                        delay = parser.crawl_delay(AGENT)
-                        rate = parser.request_rate(AGENT)
-                        paced_delay = self.config.delay
-                        if delay is not None:
-                            paced_delay = max(paced_delay, float(delay))
-                        if rate is not None:
-                            if rate.requests <= 0:
-                                self._robots_failures[host] = "robots-access-denied"
-                                return False
-                            paced_delay = max(paced_delay, rate.seconds / rate.requests)
-                        if paced_delay > self.config.max_seconds:
-                            self._robots_failures[host] = "robots-pacing-exceeds-budget"
-                            return False
-                        with self._host_lock:
-                            self._host_delay[host] = paced_delay
-                    else:
-                        self._robots_failures[host] = f"robots-http-{response.status}"
-                        logger.debug("robots denied: host=%s status=%d", host, response.status)
-                        return False
-                    self._robots[host] = parser
-                except (OSError, ValueError, RuntimeError, http.client.HTTPException,
-                        ssl.SSLError) as error:
-                    reason = (
-                        "robots-tls-error" if isinstance(error, ssl.SSLError)
-                        else "robots-dns-error" if isinstance(error, socket.gaierror)
-                        else "robots-unavailable"
-                    )
-                    self._robots_failures[host] = reason
-                    logger.debug(
-                        "robots fetch failed: host=%s cause=%s detail=%s",
-                        host, reason, type(error).__name__,
-                    )
-                    return False
-            robots = self._robots[host]
-        return robots is None or robots.can_fetch(AGENT, url)
+        return self._robots_cache.allowed(url, self._request)
 
     def _inspect(self, page: CrawlPage) -> InspectedPage:
         parts = urlsplit(page.url)
