@@ -27,6 +27,7 @@ from ace_anime_discovery.taxonomy import CONTENT_TYPES, Evidence, is_shared, saf
 logger = logging.getLogger("ace-hosts.anime-crawler")
 
 DEFAULT_MAX_JOINED_ATTEMPTS = 600
+DEFAULT_MAX_OUTBOUND_ATTEMPTS = 200
 
 _DISCOVERY_SOURCE_CLASSES = (
     "catalog", "brave-search", "redirect", "outbound", "other",
@@ -106,6 +107,7 @@ class Frontier:
         path: Path,
         *,
         max_joined_attempts: int | None = DEFAULT_MAX_JOINED_ATTEMPTS,
+        max_outbound_attempts: int | None = DEFAULT_MAX_OUTBOUND_ATTEMPTS,
     ) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         self.conn: sqlite3.Connection = sqlite3.connect(path)
@@ -115,6 +117,8 @@ class Frontier:
         self.queued_hosts: set[str] = set()
         self.max_joined_attempts: int | None = max_joined_attempts
         self.joined_attempts_this_run: int = 0
+        self.max_outbound_attempts: int | None = max_outbound_attempts
+        self.outbound_attempts_this_run: int = 0
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.executescript("""
             CREATE TABLE IF NOT EXISTS frontier (
@@ -668,6 +672,7 @@ class Frontier:
         *,
         source_class: str | None = None,
         exclude_joined: bool = False,
+        exclude_outbound: bool = False,
     ) -> tuple[str, str, int, str, str, float] | None:
         """Seek the next eligible host (or due timestamp) using queue indexes."""
         cursor = cast(
@@ -678,13 +683,16 @@ class Frontier:
             ).fetchone(),
         )
         if lane != 3 and not cursor[0] and source_class is None:
-            joined_filter = " AND f.source!='joined-candidate'" if exclude_joined else ""
+            extra_filter = (
+                (" AND f.source!='joined-candidate'" if exclude_joined else "")
+                + (" AND f.source NOT LIKE 'outbound:%'" if exclude_outbound else "")
+            )
             first = cast(
                 tuple[str, str, int, str, str, float] | None,
                 self.conn.execute(f"""
                     SELECT f.url,f.host,f.depth,f.source,f.kind,0.0
                     FROM frontier AS f
-                    WHERE f.status='pending' AND f.schedule_lane=?{joined_filter}
+                    WHERE f.status='pending' AND f.schedule_lane=?{extra_filter}
                       AND NOT EXISTS(
                           SELECT 1 FROM exhausted_hosts AS e WHERE e.host=f.host
                       )
@@ -719,11 +727,19 @@ class Frontier:
         if source_class is not None:
             base += " AND s.source_class=?"
             args_prefix += (source_class,)
-        elif exclude_joined:
-            if lane == 3:
-                base += " AND f.source!='joined-candidate'"
-            else:
-                base += " AND s.source_class!='joined-candidate'"
+        else:
+            if exclude_joined:
+                base += (
+                    " AND f.source!='joined-candidate'"
+                    if lane == 3
+                    else " AND s.source_class!='joined-candidate'"
+                )
+            if exclude_outbound:
+                base += (
+                    " AND f.source NOT LIKE 'outbound:%'"
+                    if lane == 3
+                    else " AND s.source_class!='outbound'"
+                )
         for after in (True, False):
             if lane == 3:
                 suffix = " AND s.ready_at<=?"
@@ -782,6 +798,10 @@ class Frontier:
                     self.max_joined_attempts is None
                     or self.joined_attempts_this_run < self.max_joined_attempts
                 )
+                outbound_allowed = (
+                    self.max_outbound_attempts is None
+                    or self.outbound_attempts_this_run < self.max_outbound_attempts
+                )
                 for offset in range(4):
                     lane = (turn + offset) % 4
                     if lane == 0:
@@ -796,7 +816,10 @@ class Frontier:
                         )
                         if candidate is None and host_cursor is not None and not host_cursor[0]:
                             candidate = self._next_scheduled_row(
-                                lane, now, exclude_joined=True
+                                lane,
+                                now,
+                                exclude_joined=True,
+                                exclude_outbound=not outbound_allowed,
                             )
                         if candidate is None:
                             for source_offset in range(len(_DISCOVERY_SOURCE_CLASSES)):
@@ -804,6 +827,8 @@ class Frontier:
                                     (source_turn + source_offset)
                                     % len(_DISCOVERY_SOURCE_CLASSES)
                                 ]
+                                if group == "outbound" and not outbound_allowed:
+                                    continue
                                 candidate = self._next_scheduled_row(
                                     lane, now, source_class=group
                                 )
@@ -815,7 +840,10 @@ class Frontier:
                             )
                     else:
                         candidate = self._next_scheduled_row(
-                            lane, now, exclude_joined=not joined_allowed
+                            lane,
+                            now,
+                            exclude_joined=not joined_allowed,
+                            exclude_outbound=not outbound_allowed,
                         )
                     if candidate is not None:
                         break
@@ -825,6 +853,8 @@ class Frontier:
                 chosen.append(CrawlPage(url, depth, source, kind))
                 if source == "joined-candidate":
                     self.joined_attempts_this_run += 1
+                elif source.startswith("outbound:"):
+                    self.outbound_attempts_this_run += 1
                 self.conn.execute(
                     "INSERT OR IGNORE INTO claimed_batch(host) VALUES(?)", (host,)
                 )

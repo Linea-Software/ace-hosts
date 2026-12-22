@@ -38,6 +38,7 @@ from ace_anime_discovery.anime_run_report import RunReport
 from ace_anime_discovery.anime_search import parse_brave_results, search_queries
 from ace_anime_discovery.frontier import (
     DEFAULT_MAX_JOINED_ATTEMPTS,
+    DEFAULT_MAX_OUTBOUND_ATTEMPTS,
     CrawlPage,
     Frontier,
     _DISCOVERY_SOURCE_CLASSES,  # pyright: ignore[reportPrivateUsage]
@@ -135,6 +136,7 @@ class CrawlConfig:
     max_seed_hosts: int = 1200
     max_joined_hosts: int = 1500
     max_joined_attempts: int = DEFAULT_MAX_JOINED_ATTEMPTS
+    max_outbound_attempts: int = DEFAULT_MAX_OUTBOUND_ATTEMPTS
     report_path: Path | None = None
 
     def validate(self) -> None:
@@ -149,7 +151,8 @@ class CrawlConfig:
                 not 0 <= self.max_search_queries <= 300 or
                 not 0 <= self.max_seed_hosts <= 10_000 or
                 not 0 <= self.max_joined_hosts <= 10_000 or
-                not 0 <= self.max_joined_attempts <= 10_000):
+                not 0 <= self.max_joined_attempts <= 10_000 or
+                not 0 <= self.max_outbound_attempts <= 10_000):
             raise ValueError("invalid bounded crawler configuration")
 
 
@@ -178,7 +181,9 @@ class WebCrawler:
         config.validate()
         self.config: CrawlConfig = config
         self.frontier: Frontier = Frontier(
-            config.state_path, max_joined_attempts=config.max_joined_attempts,
+            config.state_path,
+            max_joined_attempts=config.max_joined_attempts,
+            max_outbound_attempts=config.max_outbound_attempts,
         )
         self.frontier.register_skip_hosts(skip_hosts)
         self.budget: RequestBudget = RequestBudget(config.max_requests, config.max_seconds)
@@ -470,6 +475,9 @@ class WebCrawler:
                     )
                 if target in seen_redirects:
                     return InspectedPage(page, "", (), (), (), (), "redirect-loop")
+                if (page.url != f"https://{host}/" and page.kind != "directory"
+                        and is_non_content_internal_url(target)):
+                    return InspectedPage(page, "", (), (), (), (), "non-content-redirect")
                 if not self._allowed(target):
                     return InspectedPage(page, "", (), (), (), (), "redirect-robots-denied")
                 seen_redirects.add(target)
@@ -776,6 +784,8 @@ class WebCrawler:
             "enqueue_rejections": dict(sorted(self.frontier.enqueue_rejections.items())),
             "joined_attempts": self.frontier.joined_attempts_this_run,
             "max_joined_attempts": self.config.max_joined_attempts,
+            "outbound_attempts": self.frontier.outbound_attempts_this_run,
+            "max_outbound_attempts": self.config.max_outbound_attempts,
             "robots_missing_hosts": len(self._robots_missing),
             "robots_errors": dict(sorted(Counter(self._robots_failures.values()).items())),
         }

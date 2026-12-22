@@ -596,3 +596,64 @@ def test_qualified_host_defers_extra_pending_internal_urls(tmp_path: Path) -> No
         assert statuses == {"deferred"}
     finally:
         frontier.close()
+
+
+def test_same_host_redirect_to_non_content_route_stops(tmp_path: Path) -> None:
+    fetched: list[str] = []
+
+    def fetch(url: str, _budget: object, **_kwargs: object) -> PageResponse:
+        fetched.append(url)
+        if url.endswith("/robots.txt"):
+            return PageResponse(404, "text/plain", b"")
+        if url == "https://redir.example.org/manga/legacy-slug":
+            return PageResponse(301, "text/html", b"", "/genre/manga")
+        raise AssertionError(f"should not follow non-content redirect: {url}")
+
+    crawler = WebCrawler(
+        CrawlConfig(
+            tmp_path / "redir.sqlite",
+            report_path=tmp_path / "report.sqlite",
+            max_requests=10,
+            max_pages_domain=2,
+            concurrency=1,
+            delay=0,
+            max_browser=0,
+        ),
+        fetch=fetch,
+    )
+    try:
+        assert crawler.frontier.add(
+            "https://redir.example.org/manga/legacy-slug",
+            depth=1,
+            source="internal:redir.example.org",
+            priority=80,
+        )
+        stats = crawler.run()
+        assert cast(dict[str, int], stats["errors"]).get("non-content-redirect") == 1
+    finally:
+        crawler.close()
+
+    assert "https://redir.example.org/genre/manga" not in fetched
+
+
+def test_outbound_attempt_cap_preserves_catalog_budget(tmp_path: Path) -> None:
+    frontier = Frontier(tmp_path / "outbound.sqlite", max_outbound_attempts=2)
+    try:
+        for i in range(5):
+            frontier.add(
+                f"https://out-{i}.example.org/",
+                depth=1,
+                source="outbound:seed.example.org",
+                priority=55,
+            )
+        frontier.add("https://cat.example.org/", depth=0, source="catalog", priority=35)
+        claimed: list[str] = []
+        while batch := frontier.claim(2, max_pages_domain=1):
+            for page in batch:
+                claimed.append(page.source)
+                frontier.complete(page)
+    finally:
+        frontier.close()
+
+    assert claimed.count("outbound:seed.example.org") == 2
+    assert "catalog" in claimed
