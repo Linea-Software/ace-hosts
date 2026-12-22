@@ -590,7 +590,13 @@ class Frontier:
                 return row
         return None
 
-    def claim(self, limit: int, max_pages_domain: int) -> list[CrawlPage]:
+    def claim(
+        self,
+        limit: int,
+        max_pages_domain: int,
+        *,
+        active_hosts: Collection[str] = (),
+    ) -> list[CrawlPage]:
         """Rotate four stages and host cursors without ranking the whole backlog."""
         if limit <= 0 or max_pages_domain <= 0:
             return []
@@ -612,6 +618,11 @@ class Frontier:
         source_turn = (source_state[0] if source_state else 0) % len(_DISCOVERY_SOURCE_CLASSES)
         with self.conn:
             self.conn.execute("DELETE FROM claimed_batch")
+            if active_hosts:
+                self.conn.executemany(
+                    "INSERT OR IGNORE INTO claimed_batch(host) VALUES(?)",
+                    [(host,) for host in active_hosts],
+                )
             for _ in range(limit):
                 for offset in range(4):
                     lane = (turn + offset) % 4

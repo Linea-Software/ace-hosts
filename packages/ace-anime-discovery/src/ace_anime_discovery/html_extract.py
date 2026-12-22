@@ -60,7 +60,7 @@ def missing_robots_html(body: bytes) -> bool:
     return bool(title and MISSING_ROBOTS_TITLE.search(title.group(1)))
 
 
-def _is_non_content_internal_url(url: str) -> bool:
+def is_non_content_internal_url(url: str) -> bool:
     parsed = urlsplit(url)
     segments = [seg.casefold() for seg in unquote(parsed.path).split("/") if seg]
     if segments and re.fullmatch(r"[a-z]{2}(?:-[a-z]{2})?", segments[0]):
@@ -72,6 +72,9 @@ def _is_non_content_internal_url(url: str) -> bool:
         if _SEARCH_QUERY_KEYS & query.keys():
             return True
     return False
+
+
+_is_non_content_internal_url = is_non_content_internal_url
 
 
 class DirectoryLinks:

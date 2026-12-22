@@ -330,3 +330,147 @@ def test_topical_hostname_hint_rejects_known_false_substrings() -> None:
     assert not has_topical_hostname_hint("bienesraicesbucaramanga.com")
     assert not has_topical_hostname_hint("birdmangaluru.in")
     assert not has_topical_hostname_hint("biomangalica.com")
+
+
+def test_pinned_http_client_caches_dns_within_ttl() -> None:
+    from ace_anime_discovery.http_client import PinnedHttpClient
+
+    calls = 0
+
+    def resolver(host: str) -> tuple[str, ...]:
+        nonlocal calls
+        calls += 1
+        assert host == "reader.example.org"
+        return ("93.184.216.34",)
+
+    client = PinnedHttpClient(dns_ttl=60.0, resolver=resolver)
+    try:
+        assert client.resolve("reader.example.org") == ("93.184.216.34",)
+        assert client.resolve("reader.example.org") == ("93.184.216.34",)
+        assert calls == 1
+    finally:
+        client.close()
+
+
+def test_sitemap_skipped_on_non_topical_homepage_and_filtered_on_topical(tmp_path: Path) -> None:
+    fetched: list[str] = []
+
+    def fetch(url: str, _budget: object, **_kwargs: object) -> PageResponse:
+        fetched.append(url)
+        if url.endswith("/robots.txt"):
+            return PageResponse(404, "text/plain", b"")
+        if url == "https://generic.example.org/":
+            return PageResponse(200, "text/html", b"<title>Bakery Shop</title>")
+        if url == "https://manga.example.org/":
+            return PageResponse(200, "text/html", b"<title>Read Manga Online</title>")
+        if url == "https://manga.example.org/sitemap.xml":
+            return PageResponse(
+                200, "application/xml",
+                b'<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'
+                + b"<url><loc>https://manga.example.org/news/manga-update</loc></url>"
+                + b"<url><loc>https://manga.example.org/genre/manga</loc></url>"
+                + b"<url><loc>https://manga.example.org/manga/starlight</loc></url>"
+                + b"</urlset>",
+            )
+        if url == "https://manga.example.org/manga/starlight":
+            return PageResponse(200, "text/html", b"<title>Starlight Manga</title>")
+        raise AssertionError(f"unexpected fetch: {url}")
+
+    crawler = WebCrawler(
+        CrawlConfig(
+            tmp_path / "s.sqlite", report_path=tmp_path / "r.sqlite",
+            max_requests=20, max_pages_domain=3, max_depth=1,
+            concurrency=2, delay=0, max_browser=0,
+        ),
+        fetch=fetch,
+    )
+    try:
+        crawler.frontier.add("https://generic.example.org/", depth=0, source="joined-candidate")
+        crawler.frontier.add("https://manga.example.org/", depth=0, source="joined-candidate")
+        crawler.run()
+    finally:
+        crawler.close()
+
+    assert "https://generic.example.org/sitemap.xml" not in fetched
+    assert "https://manga.example.org/sitemap.xml" in fetched
+    assert "https://manga.example.org/manga/starlight" in fetched
+    assert "https://manga.example.org/news/manga-update" not in fetched
+    assert "https://manga.example.org/genre/manga" not in fetched
+
+
+def test_robots_same_host_redirect_is_followed_and_loops_stop(tmp_path: Path) -> None:
+    fetched: list[str] = []
+
+    def fetch(url: str, _budget: object, **_kwargs: object) -> PageResponse:
+        fetched.append(url)
+        if url == "https://samehost.example.org/robots.txt":
+            return PageResponse(301, "text/plain", b"", "/en/robots.txt")
+        if url == "https://samehost.example.org/en/robots.txt":
+            return PageResponse(200, "text/plain", b"User-agent: *\nAllow: /\n")
+        if url == "https://samehost.example.org/":
+            return PageResponse(200, "text/html", b"<title>Bakery</title>")
+        if url == "https://loop.example.org/robots.txt":
+            return PageResponse(302, "text/plain", b"", "/robots.txt")
+        raise AssertionError(f"unexpected fetch: {url}")
+
+    crawler = WebCrawler(
+        CrawlConfig(
+            tmp_path / "s.sqlite", report_path=tmp_path / "r.sqlite",
+            max_requests=20, max_pages_domain=1, concurrency=1, delay=0, max_browser=0,
+        ),
+        fetch=fetch,
+    )
+    try:
+        crawler.frontier.add("https://samehost.example.org/", depth=0, source="catalog")
+        crawler.frontier.add("https://loop.example.org/", depth=0, source="catalog")
+        crawler.run()
+    finally:
+        crawler.close()
+
+    assert "https://samehost.example.org/en/robots.txt" in fetched
+    assert "https://samehost.example.org/" in fetched
+    assert "https://loop.example.org/" not in fetched
+
+
+def test_continuous_scheduler_does_not_block_on_slow_host(tmp_path: Path) -> None:
+    import threading
+
+    fast_done = threading.Event()
+    slow_started = threading.Event()
+    finished_order: list[str] = []
+    order_lock = threading.Lock()
+
+    def fetch(url: str, _budget: object, **_kwargs: object) -> PageResponse:
+        if url.endswith("/robots.txt"):
+            return PageResponse(404, "text/plain", b"")
+        if "slow.example.org" in url:
+            slow_started.set()
+            fast_done.wait(timeout=3.0)
+            with order_lock:
+                finished_order.append("slow")
+            return PageResponse(200, "text/html", b"<title>Slow</title>")
+        slow_started.wait(timeout=3.0)
+        with order_lock:
+            finished_order.append(url.split("//", 1)[1].split(".", 1)[0])
+        if url.startswith("https://fast2.example.org"):
+            fast_done.set()
+        return PageResponse(200, "text/html", b"<title>Fast</title>")
+
+    crawler = WebCrawler(
+        CrawlConfig(
+            tmp_path / "s.sqlite", report_path=tmp_path / "r.sqlite",
+            max_requests=20, max_pages_domain=1, concurrency=2, delay=0, max_browser=0,
+        ),
+        fetch=fetch,
+    )
+    try:
+        crawler.frontier.add("https://slow.example.org/", depth=0, source="catalog", priority=90)
+        crawler.frontier.add("https://fast1.example.org/", depth=0, source="catalog", priority=80)
+        crawler.frontier.add("https://fast2.example.org/", depth=0, source="catalog", priority=70)
+        crawler.run()
+    finally:
+        crawler.close()
+
+    assert fast_done.is_set()
+    assert finished_order.index("fast1") < finished_order.index("slow")
+    assert finished_order.index("fast2") < finished_order.index("slow")

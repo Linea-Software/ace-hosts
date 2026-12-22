@@ -20,7 +20,7 @@ import uuid
 import xml.etree.ElementTree as ET
 from collections import Counter
 from collections.abc import Callable, Collection, Iterable
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
@@ -50,6 +50,7 @@ from ace_anime_discovery.html_extract import (
     OPAQUE_CONTENT_ANCHOR,
     LinkCollector,
     SitePage,
+    is_non_content_internal_url,
     missing_robots_html,
     ranked_links,
 )
@@ -58,6 +59,7 @@ from ace_anime_discovery.http_client import (
     MAX_HTML,
     MAX_ROBOTS,
     PageResponse,
+    PinnedHttpClient,
     RequestBudget,
     normalize_url,
     resolved_public_addresses,
@@ -166,7 +168,7 @@ class WebCrawler:
     def __init__(
         self,
         config: CrawlConfig,
-        fetch: Callable[..., PageResponse] = safe_get,
+        fetch: Callable[..., PageResponse] | None = None,
         *,
         skip_hosts: Collection[str] = (),
     ) -> None:
@@ -175,7 +177,13 @@ class WebCrawler:
         self.frontier: Frontier = Frontier(config.state_path)
         self.frontier.register_skip_hosts(skip_hosts)
         self.budget: RequestBudget = RequestBudget(config.max_requests, config.max_seconds)
-        self.fetch: Callable[..., PageResponse] = fetch
+        if fetch is None:
+            client = PinnedHttpClient()
+            self._http_client: PinnedHttpClient | None = client
+            self.fetch: Callable[..., PageResponse] = client.get
+        else:
+            self._http_client = None
+            self.fetch = fetch
         self._robots: dict[str, RobotFileParser | None] = {}
         self._robots_missing: set[str] = set()
         self._robots_failures: dict[str, str] = {}
@@ -212,6 +220,8 @@ class WebCrawler:
         self._http_latency: Counter[str] = Counter()
 
     def close(self) -> None:
+        if self._http_client is not None:
+            self._http_client.close()
         self.report.close()
         self.frontier.close()
 
@@ -423,6 +433,35 @@ class WebCrawler:
                 robots_url = "https://" + host + "/robots.txt"
                 try:
                     response = self._request(robots_url, max_bytes=MAX_ROBOTS)
+                    seen_robots = {robots_url}
+                    for _ in range(2):
+                        if response.status not in (301, 302, 307, 308) or not response.location:
+                            break
+                        target = normalize_url(urljoin(robots_url, response.location))
+                        if not target:
+                            break
+                        target_host = urlsplit(target).hostname
+                        if target_host != host:
+                            # Cross-host robots redirects remain fail-closed for this
+                            # host, while queuing the safe target as a fresh lead.
+                            candidate = f"https://{target_host}/" if target_host else ""
+                            if (target_host and safe_hostname(target_host)
+                                    and public_crawl_url(candidate)):
+                                self._robots_redirects[host] = candidate
+                            break
+                        target_parts = urlsplit(target)
+                        robots_path_ok = (
+                            target_parts.path.casefold().endswith("/robots.txt")
+                            and not target_parts.query
+                            and public_crawl_url(
+                                f"https://{target_host}{target_parts.path.rsplit('/', 1)[0]}/"
+                            )
+                        )
+                        if target in seen_robots or not (public_crawl_url(target) or robots_path_ok):
+                            break
+                        seen_robots.add(target)
+                        robots_url = target
+                        response = self._request(robots_url, max_bytes=MAX_ROBOTS)
                     if response.status in (401, 403):
                         self._robots_failures[host] = "robots-access-denied"
                         return False
@@ -474,18 +513,6 @@ class WebCrawler:
                         with self._host_lock:
                             self._host_delay[host] = paced_delay
                     else:
-                        # Robots redirects remain fail-closed for this host, but a
-                        # safe cross-host HTTPS redirect (e.g. apex -> www or new
-                        # domain) is recorded so the target becomes a fresh lead.
-                        if response.status in (301, 302, 307, 308) and response.location:
-                            target = normalize_url(urljoin(robots_url, response.location))
-                            if target:
-                                target_host = urlsplit(target).hostname
-                                candidate = f"https://{target_host}/" if target_host else ""
-                                if (target_host and target_host != host
-                                        and safe_hostname(target_host)
-                                        and public_crawl_url(candidate)):
-                                    self._robots_redirects[host] = candidate
                         self._robots_failures[host] = f"robots-http-{response.status}"
                         logger.debug("robots denied: host=%s status=%d", host, response.status)
                         return False
@@ -587,7 +614,8 @@ class WebCrawler:
                 if not prominent and thematic_internal < 2:
                     categories = ()
             paths: list[str] = []
-            if page.depth == 0 and page.kind != "directory":
+            # Only spend a sitemap request on topical homepages; skip non-content paths.
+            if page.depth == 0 and page.kind != "directory" and categories:
                 sitemap = "https://" + host + "/sitemap.xml"
                 if self._allowed(sitemap) and self.budget.remaining():
                     try:
@@ -600,9 +628,10 @@ class WebCrawler:
                                         break
                                     if element.tag.rsplit("}", 1)[-1] == "loc" and element.text:
                                         loc = normalize_url(element.text)
-                                        if loc and urlsplit(loc).hostname == host and (
-                                                site_categories(unquote(urlsplit(loc).path))
-                                                or content_page_path(urlsplit(loc).path)):
+                                        if (loc and urlsplit(loc).hostname == host
+                                                and not is_non_content_internal_url(loc)
+                                                and (site_categories(unquote(urlsplit(loc).path))
+                                                     or content_page_path(urlsplit(loc).path))):
                                             paths.append(loc)
                     except (OSError, ValueError, RuntimeError, ET.ParseError, http.client.HTTPException):
                         pass
@@ -752,20 +781,14 @@ class WebCrawler:
         if page.depth >= self.config.max_depth or not (categories or page.kind == "directory"):
             self.frontier.complete(page)
             return
-        for href in data.links:
-            url = normalize_url(urljoin(page.url, href))
-            if not url:
-                continue
+        for url in data.links:
             target = urlsplit(url).hostname
             if target is None:
                 continue
             if target == host:
-                if (site_categories(unquote(urlsplit(url).path))
-                        or content_page_path(urlsplit(url).path)
-                        or (categories and url in data.links)):
-                    self.frontier.add(
-                        url, depth=page.depth + 1, source="internal:" + host, priority=80,
-                    )
+                self.frontier.add(
+                    url, depth=page.depth + 1, source="internal:" + host, priority=80,
+                )
             elif safe_hostname(target) and not self.frontier.is_skipped(target):
                 self.frontier.add(
                     "https://" + target + "/", depth=page.depth + 1,
@@ -788,15 +811,34 @@ class WebCrawler:
         )
         try:
             with ThreadPoolExecutor(max_workers=self.config.concurrency) as workers:
-                while self.budget.remaining():
-                    batch = self.frontier.claim(
-                        self.config.concurrency, self.config.max_pages_domain
-                    )
-                    if not batch:
+                pending: dict[Future[InspectedPage], str] = {}
+                exhausted = False
+                while pending or (not exhausted and self.budget.remaining()):
+                    while (
+                        not exhausted
+                        and self.budget.remaining()
+                        and len(pending) < self.config.concurrency
+                    ):
+                        slots = self.config.concurrency - len(pending)
+                        batch = self.frontier.claim(
+                            slots,
+                            self.config.max_pages_domain,
+                            active_hosts=set(pending.values()),
+                        )
+                        if not batch:
+                            exhausted = True
+                            break
+                        for item in batch:
+                            host = urlsplit(item.url).hostname or ""
+                            pending[workers.submit(self._inspect, item)] = host
+                    if not pending:
                         break
-                    results = list(workers.map(self._inspect, batch))
-                    for result in results:
-                        self._record(result, browser)
+                    done, _ = wait(pending, return_when=FIRST_COMPLETED)
+                    for future in done:
+                        pending.pop(future)
+                        self._record(future.result(), browser)
+                        if self.budget.remaining():
+                            exhausted = False
         finally:
             if browser is not None:
                 browser.close()
