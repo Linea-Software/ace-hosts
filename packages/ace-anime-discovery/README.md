@@ -10,11 +10,24 @@ From the `ace-hosts` repository root:
 uv sync --locked
 uv run ace-anime-discover --refresh --crawl-web \
   --crawl-requests 8000 --crawl-seconds 4500 --crawl-workers 12 \
-  --crawl-seed-hosts 1400 --crawl-joined-hosts 1800
+  --crawl-seed-hosts 2000 --crawl-joined-hosts 400 --crawl-pages-per-domain 5
 uv run ace-anime-propose
 ```
 
 The pipeline loads the currently downloaded catalogs and joined input produced by `ace-hosts` as optional discovery hints and for release-baseline comparisons. **A newly discovered site does not need to appear in any third-party list or extension catalog to qualify for a review proposal.** Paths can be overridden with CLI arguments. If invoked outside that directory, set `ACE_HOSTS_ROOT` or pass absolute paths for each input/output. The original `scripts/anime_*.py` import paths and discovery/proposal CLI scripts remain supported for compatibility.
+
+## Module Layout
+
+- `taxonomy.py`: canonical hostname validation, shared-infrastructure rules, genre taxonomy and `Evidence` records.
+- `catalogs.py`: extension catalog registry (including active community anime catalogs sharing their ecosystem family) and adapters.
+- `http_client.py`: pinned-DNS HTTPS client, URL normalization and request/time budget.
+- `html_extract.py`: bounded Beautiful Soup 4 metadata extraction and non-content-filtered link ranking.
+- `frontier.py`: persistent SQLite frontier, 4-lane fair scheduler, already-covered host exclusion, persisted homepage genres and error-aware exponential backoff.
+- `anime_content_verification.py`: deterministic structural verification for anime episode/series pages, manga/webtoon readers and novel chapters.
+- `anime_crawler.py`: bounded robots-aware web crawler orchestrator.
+- `anime_discovery.py`: catalog fetching, candidate classification and discovery CLI.
+- `anime_run_report.py` & `anime_diagnostics.py`: per-run SQLite diagnostics artifact and source-yield reporting.
+- `propose_anime_sites.py`: maintainer-review PR proposal generator.
 
 ## Design
 

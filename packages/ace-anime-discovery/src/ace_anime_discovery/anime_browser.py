@@ -6,9 +6,7 @@ HTTPS hostname. No logins, downloads, scrolling or recursive crawling.
 """
 from __future__ import annotations
 
-import ipaddress
 import logging
-import socket
 from contextlib import ExitStack
 from urllib.parse import urlsplit
 
@@ -17,21 +15,11 @@ from playwright.sync_api import Error as PlaywrightError
 from typing_extensions import Self
 
 from ace_anime_discovery.anime_crawl_policy import public_crawl_url
+from ace_anime_discovery.http_client import is_public_dns
 
 logger = logging.getLogger("ace-hosts.anime-browser")
 MAX_RENDER_BYTES = 1_000_000
 MAX_BROWSER_REQUESTS = 60
-
-
-def is_public_dns(host: str) -> bool:
-    """Require all currently resolved addresses to be globally routable."""
-    try:
-        addresses = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
-        return bool(addresses) and all(
-            ipaddress.ip_address(address[4][0]).is_global for address in addresses
-        )
-    except (OSError, ValueError):
-        return False
 
 
 def same_origin_https(url: str, hostname: str) -> bool:

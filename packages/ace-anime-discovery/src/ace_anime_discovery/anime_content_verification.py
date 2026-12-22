@@ -11,10 +11,12 @@ import json
 import re
 from dataclasses import dataclass
 from typing import cast
+from urllib.parse import parse_qs, unquote, urljoin, urlsplit
 
 from bs4 import BeautifulSoup, Tag
 from bs4.element import NavigableString
-from urllib.parse import parse_qs, unquote, urljoin, urlsplit
+
+from ace_anime_discovery.taxonomy import CATEGORY_PATTERNS, CONTENT_TYPES
 
 MAX_HTML_CHARS = 650_000
 MAX_TITLE_CHARS = 200
@@ -26,33 +28,26 @@ MAX_SCANNED_IMAGES = 4000
 
 _VISUAL = frozenset({"manga", "manhwa", "manhua", "webtoon", "scanlation"})
 _NOVELS = frozenset({"light-novel", "webnovel"})
-_SUPPORTED = _VISUAL | _NOVELS | {"anime"}
-_CATEGORY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("anime", re.compile(r"(?<![a-z])animes?(?![a-z])|アニメ|动漫|動畫|애니메이션|аниме|أنمي|انمي", re.I)),
-    ("manga", re.compile(r"(?<![a-z])mangas?(?![a-z])|漫画|漫畫|マンガ|マンガ|مانجا|مانغا|манга|มังงะ|truyện tranh|fumetti giapponesi", re.I)),
-    ("manhwa", re.compile(r"(?<![a-z])manhwa(?![a-z])|만화|манхва", re.I)),
-    ("manhua", re.compile(r"(?<![a-z])manhua(?![a-z])|国漫|國漫", re.I)),
-    ("webtoon", re.compile(r"(?<![a-z])webtoons?(?![a-z])|웹툰|条漫|條漫", re.I)),
-    ("scanlation", re.compile(r"(?<![a-z])scanlations?(?![a-z])|scantrad|scanlationes", re.I)),
-    ("light-novel", re.compile(r"(?<![a-z])light[\s_-]*novels?(?![a-z])|ライトノベル|ラノベ|라이트노벨|ранобэ", re.I)),
-    ("webnovel", re.compile(r"(?<![a-z])web[\s_-]*novels?(?![a-z])|网络小说|網絡小說|웹소설|tiểu thuyết mạng", re.I)),
-)
+_SUPPORTED = CONTENT_TYPES
+
 _CHAPTER = re.compile(
-    r"(?<![a-z])(?:chapters?|episodes?|eps?\.?\s*\d+|cap[ií]tulos?|"
-    r"epis[oó]dios?|chapitres?|kapitel|capitoli?|episodi|"
-    r"b[oö]l[uü]m|g[lł]ava|глава|серия|第\s*\d+\s*[話话章回]|"
-    r"第.{1,12}(?:話|话|章|回)|\d+\s*화|ตอนที่\s*\d+|"
-    r"章节|章節|ตอน\s*\d+)(?![a-z])",
+    r"(?<![a-z])(?:chapters?|episodes?|eps?[-_.\s]?\d+|cap[ií]tulos?|"
+    r"epis[oó]dios?|chapitres?|kapitel|folgen?|capitoli?|episodi|"
+    r"b[oö]l[uü]m|g[lł]ava|глава|серия|эпизод|ova[-_.\s]?\d+|"
+    r"第\s*\d+\s*[話话章回]|第.{1,12}(?:話|话|章|回)|\d+\s*화|"
+    r"ตอนที่\s*\d+|ตอน\s*\d+|t[aậ]p\s*\d+|الحلقة|章节|章節)(?![a-z])",
     re.I,
 )
 _SERIES = re.compile(
-    r"(?<![a-z])(?:series|serie|série|season|seasons|"
+    r"(?<![a-z])(?:series|serie|série|season|seasons|episodes?|episodi|"
     r"chapters?|cap[ií]tulos?|chapitres?|目录|目錄|목록|"
-    r"作品|連載|연재|章节|章節)(?![a-z])", re.I,
+    r"作品|連載|연재|章节|章節|全集)(?![a-z])",
+    re.I,
 )
 _NOVEL_CHAPTER = re.compile(
     r"(?<![a-z])(?:novels?|romanzo|romance|小説|小说|小說|소설|"
-    r"นิยาย|truy[eệ]n|глава)(?![a-z])", re.I,
+    r"นิยาย|truy[eệ]n|глава)(?![a-z])",
+    re.I,
 )
 _READER = re.compile(
     r"(?<![a-z])(?:manga[-_\s]?reader|comic[-_\s]?reader|"
@@ -62,11 +57,26 @@ _READER = re.compile(
     r"page[-_\s]?(?:image|img)|reading-content)(?![a-z])",
     re.I,
 )
+_PLAYER = re.compile(
+    r"(?<![a-z])(?:video[-_\s]?player|anime[-_\s]?player|episode[-_\s]?player|"
+    r"player[-_\s]?(?:embed|container|box|wrapper|frame|area)|embed[-_\s]?player|"
+    r"watch[-_\s]?player|stream[-_\s]?player|video[-_\s]?embed|"
+    r"episode[-_\s]?servers?|servers?[-_\s]?list|jwplayer|video-js|plyr|artplayer)(?![a-z])",
+    re.I,
+)
 _NOVEL_BODY = re.compile(
     r"(?:novel|chapter|reading|story)[-_\s]?(?:body|content|text)|"
-    r"(?:entry-content|reading-area)", re.I,
+    r"(?:entry-content|reading-area)",
+    re.I,
 )
-_PAGE_IMAGE = re.compile(r"(?:page|chapter|reader|comic|manga)[-_ ]?\d{1,4}\b|(?:page|chapter)[-_ ]?(?:image|img)", re.I)
+_PAGE_IMAGE = re.compile(
+    r"(?:page|chapter|reader|comic|manga)[-_ ]?\d{1,4}\b|(?:page|chapter)[-_ ]?(?:image|img)",
+    re.I,
+)
+_ANIME_ROUTE_SEGMENTS = frozenset({
+    "anime", "animes", "watch", "episode", "episodes", "ep", "stream",
+    "ver", "guarda", "assistir", "regarder", "nonton", "izle", "ova", "ona",
+})
 
 _NON_CONTENT_SEGMENTS = frozenset({
     "search", "searches", "category", "categories", "tag", "tags",
@@ -83,16 +93,19 @@ _SHOP_SEGMENTS = frozenset({
 })
 _ERROR_TITLE = re.compile(
     r"^(?:404|403|not found|access denied|just a moment|error|"
-    r"under construction|coming soon)\b", re.I,
+    r"under construction|coming soon)\b",
+    re.I,
 )
 _EDITORIAL_TITLE = re.compile(
     r"(?<![a-z])(?:news|reviews?|recap|interviews?|press release|"
-    r"release date|announced|breaking)(?![a-z])", re.I,
+    r"release date|announced|breaking)(?![a-z])",
+    re.I,
 )
 _PRODUCT_ACTION = re.compile(
     r"(?<![a-z])(?:add to cart|buy now|shop now|in stock|"
     r"add to basket|ajouter au panier|comprar ahora|"
-    r"aggiungi al carrello|カートに入れる|장바구니)(?![a-z])", re.I,
+    r"aggiungi al carrello|カートに入れる|장바구니)(?![a-z])",
+    re.I,
 )
 
 
@@ -113,7 +126,7 @@ def _clean(text: str, limit: int = MAX_TITLE_CHARS) -> str:
 
 
 def _categories(text: str) -> set[str]:
-    return {name for name, pattern in _CATEGORY_PATTERNS if pattern.search(text)}
+    return {name for name, pattern in CATEGORY_PATTERNS if pattern.search(text)}
 
 
 def _schema_types(value: object) -> set[str]:
@@ -158,6 +171,7 @@ class _ContentParser:
         self.link_targets: set[str] = set()
         self.reader_images: int = 0
         self.reader_container: bool = False
+        self.player_container: bool = False
         self.video_sources: int = 0
         self.iframes: int = 0
         self.novel_chars: int = 0
@@ -168,10 +182,11 @@ class _ContentParser:
     @staticmethod
     def _classes(tag: Tag) -> str:
         raw_classes: object = tag.get("class") or []
-        tokens = (" ".join(str(token) for token in cast(list[object], raw_classes))
-                  if isinstance(raw_classes, list) else str(raw_classes))
-        return " ".join((tokens, str(tag.get("id") or ""),
-                         str(tag.get("itemprop") or "")))
+        tokens = (
+            " ".join(str(token) for token in cast(list[object], raw_classes))
+            if isinstance(raw_classes, list) else str(raw_classes)
+        )
+        return " ".join((tokens, str(tag.get("id") or ""), str(tag.get("itemprop") or "")))
 
     def feed(self, html: str, *, parsed_soup: BeautifulSoup | None = None) -> None:
         soup = parsed_soup if parsed_soup is not None else BeautifulSoup(html[:MAX_HTML_CHARS], "lxml")
@@ -197,16 +212,28 @@ class _ContentParser:
                 continue
 
         containers = soup.select("div, section, main, article")
-        self.reader_container = any(_READER.search(self._classes(tag)) for tag in containers)
-        self.novel_container = any(_NOVEL_BODY.search(self._classes(tag)) for tag in containers)
+        for tag in containers:
+            marker = self._classes(tag)
+            if not self.reader_container and _READER.search(marker):
+                self.reader_container = True
+            if not self.novel_container and _NOVEL_BODY.search(marker):
+                self.novel_container = True
+            if not self.player_container and (
+                _PLAYER.search(marker)
+                or tag.has_attr("data-embed")
+                or tag.has_attr("data-video")
+                or tag.has_attr("data-stream")
+            ):
+                self.player_container = True
 
         # Cap accepted reader images, not the first decorative images.
-        # Bound total scanning independently for predictable processing.
         for image in soup.find_all("img", limit=MAX_SCANNED_IMAGES):
             if self.reader_images >= MAX_IMAGES:
                 break
-            source = (image.get("src") or image.get("data-src") or
-                      image.get("data-original") or image.get("data-lazy-src"))
+            source = (
+                image.get("src") or image.get("data-src")
+                or image.get("data-original") or image.get("data-lazy-src")
+            )
             url = str(source or "")
             if not url or url.startswith(("data:", "javascript:")):
                 continue
@@ -227,8 +254,8 @@ class _ContentParser:
         for source in soup.select("source[src]"):
             if str(source.get("type") or "").casefold().startswith("video/"):
                 self.video_sources += 1
-        for iframe in soup.select("iframe[src]"):
-            address = str(iframe.get("src") or "")
+        for iframe in soup.select("iframe"):
+            address = str(iframe.get("src") or iframe.get("data-src") or "")
             if address and not address.startswith(("javascript:", "data:", "#")) and (
                 iframe.has_attr("allowfullscreen")
                 or "player" in self._classes(iframe).casefold()
@@ -239,8 +266,10 @@ class _ContentParser:
         for link in soup.find_all("a", href=True, limit=MAX_SCANNED_LINKS):
             if len(self.link_targets) >= MAX_LINKS:
                 break
-            self._record_link(str(link.get("href") or ""),
-                              link.get_text(" ", strip=True)[:300])
+            self._record_link(
+                str(link.get("href") or ""),
+                link.get_text(" ", strip=True)[:300],
+            )
         for paragraph in soup.find_all("p", limit=300):
             if paragraph.find_parent(["script", "style", "noscript", "template"]):
                 continue
@@ -279,8 +308,10 @@ class _ContentParser:
 
     @property
     def title(self) -> str:
-        return _clean(" ".join(self.title_parts) or self.og_title or
-                      (self.headings[0] if self.headings else ""))
+        return _clean(
+            " ".join(self.title_parts) or self.og_title
+            or (self.headings[0] if self.headings else "")
+        )
 
 
 def verify_content_page(
@@ -328,11 +359,12 @@ def verify_content_page(
     if not title or _ERROR_TITLE.search(title):
         negatives.add("missing_or_error_title")
 
+    has_video_player = bool(parser.video_sources or parser.iframes or parser.player_container)
     if parser.link_targets:
         positives.add("onsite_chapter_episode_links")
     if parser.reader_images:
         positives.add("reader_images")
-    if parser.video_sources or parser.iframes:
+    if has_video_player:
         positives.add("playable_video")
     if parser.novel_chars >= 140 and parser.novel_paragraphs >= 2:
         positives.add("longform_paragraphs")
@@ -341,25 +373,27 @@ def verify_content_page(
     comic_schema = bool(types & {
         "comicstory", "comicseries", "comicissue", "visualartwork", "comic",
     })
-    series_schema = bool(types & {"creativeworkseries", "bookseries", "comicseries"})
+    series_schema = bool(types & {
+        "creativeworkseries", "bookseries", "comicseries", "tvseries", "tvseason",
+    })
     episode_schema = bool(types & {"tvepisode", "episode"})
     if comic_schema or series_schema or episode_schema or types & {"chapter", "book"}:
         positives.add("content_schema")
     if _PRODUCT_ACTION.search(" ".join(parser.body_text_samples)):
-        # Store an action signal, but require the combined structural evidence
-        # of a shop route or product schema to treat it as a hard veto.
         negatives.add("commercial_action")
     if not categories:
         negatives.add("no_supported_genre")
     if not parser.link_targets and not parser.reader_images and not (
-        parser.video_sources or parser.iframes or parser.novel_chars >= 140
+        has_video_player or parser.novel_chars >= 140
     ):
         negatives.add("no_content_structure")
 
     heading_text = " ".join((title, *parser.headings))
-    chapter_context = bool(_CHAPTER.search(heading_text + " " + unquote(parsed_url.path)))
-    novel_context = bool(_NOVEL_CHAPTER.search(heading_text + " " + unquote(parsed_url.path)))
-    series_context = bool(_SERIES.search(heading_text + " " + unquote(parsed_url.path)))
+    path_text = unquote(parsed_url.path)
+    chapter_context = bool(_CHAPTER.search(heading_text + " " + path_text))
+    novel_context = bool(_NOVEL_CHAPTER.search(heading_text + " " + path_text))
+    series_context = bool(_SERIES.search(heading_text + " " + path_text))
+    anime_route = bool(first and first[0] in _ANIME_ROUTE_SEGMENTS and len(first) >= 2)
     count_links = len(parser.link_targets)
     content_code = ""
     if categories & _VISUAL and (
@@ -368,8 +402,8 @@ def verify_content_page(
         or (parser.reader_images >= 1 and chapter_context and count_links >= 1)
     ):
         content_code = "verified_reader"
-    elif "anime" in categories and (parser.video_sources or parser.iframes) and (
-        chapter_context or episode_schema
+    elif "anime" in categories and has_video_player and (
+        chapter_context or episode_schema or count_links >= 1
     ):
         content_code = "verified_episode"
     elif categories & _NOVELS and parser.novel_paragraphs >= 2 and parser.novel_chars >= 140 and (
@@ -379,6 +413,11 @@ def verify_content_page(
     elif (categories & (_VISUAL | _NOVELS)) and (
         (count_links >= 2 and (series_context or comic_schema or series_schema))
         or (count_links >= 1 and series_schema and series_context)
+    ):
+        content_code = "verified_series_chapters"
+    elif "anime" in categories and (
+        (count_links >= 2 and (series_context or chapter_context or series_schema or anime_route))
+        or (count_links >= 1 and series_schema and (series_context or chapter_context))
     ):
         content_code = "verified_series_chapters"
 
@@ -391,8 +430,6 @@ def verify_content_page(
         or bool(_PRODUCT_ACTION.search(title))
         or any(_PRODUCT_ACTION.search(heading) for heading in parser.headings)
     ):
-        # Prominent purchase calls veto products; incidental shop banners
-        # within a real reader remain only diagnostic.
         hard_veto.add("commerce_page")
     verified = bool(content_code) and not hard_veto
     if not content_code:

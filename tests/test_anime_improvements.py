@@ -1,0 +1,332 @@
+"""Offline regression tests for modularization and anime discovery improvements."""
+from __future__ import annotations
+
+import time
+from pathlib import Path
+from typing import cast
+
+from ace_anime_discovery.anime_content_verification import verify_content_page
+from ace_anime_discovery.anime_crawler import (
+    CrawlConfig,
+    Frontier,
+    PageResponse,
+    WebCrawler,
+    ranked_links,
+)
+from ace_anime_discovery.anime_discovery import CATALOGS, Evidence, classify, parse_catalog
+from ace_anime_discovery.taxonomy import has_topical_hostname_hint
+
+
+def _html(title: str, body: str, *, head: str = "") -> str:
+    return f"<html><head><title>{title}</title>{head}</head><body>{body}</body></html>"
+
+
+def test_anime_series_page_with_episode_links_verifies() -> None:
+    body = (
+        "<h1>Starlight Odyssey</h1>"
+        '<a href="/watch/starlight-odyssey-ep-1">Episode 1</a>'
+        '<a href="/watch/starlight-odyssey-ep-2">Episode 2</a>'
+        '<a href="/watch/starlight-odyssey-ep-3">Episode 3</a>'
+    )
+    result = verify_content_page(
+        _html("Starlight Odyssey — Watch Anime", body),
+        "https://stream.example.org/anime/starlight-odyssey",
+    )
+    assert result.verified
+    assert result.codes == ("verified_series_chapters",)
+    assert "anime" in result.categories
+    assert "onsite_chapter_episode_links" in result.positive_signals
+
+
+def test_anime_episode_page_with_js_player_container_verifies() -> None:
+    body = (
+        '<div id="video-player" data-embed="https://cdn.example.net/e/42"></div>'
+        '<a href="/watch/starlight-ep-2">Ep 2</a>'
+    )
+    result = verify_content_page(
+        _html("Starlight Ep 1 Sub", body),
+        "https://stream.example.org/watch/starlight-ep-1",
+        homepage_categories=("anime",),
+    )
+    assert result.verified
+    assert result.codes == ("verified_episode",)
+    assert "playable_video" in result.positive_signals
+
+    # Editorial/commerce vetoes remain authoritative even with player markup.
+    vetoed = verify_content_page(
+        _html("Starlight Ep 1 Review", body),
+        "https://blog.example.org/news/starlight-ep-1",
+        homepage_categories=("anime",),
+    )
+    assert not vetoed.verified
+    assert "editorial_page" in vetoed.negative_signals
+
+
+def test_homepage_categories_persist_across_crawler_runs(tmp_path: Path) -> None:
+    state = tmp_path / "state.sqlite"
+    host = "animehub.example.org"
+
+    def fetch_run1(url: str, _budget: object, **_kwargs: object) -> PageResponse:
+        if url.endswith("/robots.txt"):
+            return PageResponse(404, "text/plain", b"Not Found")
+        if url.endswith("/sitemap.xml"):
+            return PageResponse(404, "text/plain", b"Not Found")
+        if url == f"https://{host}/":
+            return PageResponse(
+                200, "text/html",
+                b"<title>AnimeHub - Watch Anime Online</title>"
+                + b'<a href="/watch/aurora-ep-1">Aurora Ep 1</a>'
+                + b'<a href="/watch/nebula-ep-1">Nebula Ep 1</a>',
+            )
+        raise AssertionError(f"unexpected fetch in run 1: {url}")
+
+    # Run 1 inspects only the homepage (max_pages_domain=1), queueing internal links.
+    first = WebCrawler(
+        CrawlConfig(
+            state, report_path=tmp_path / "r1.sqlite",
+            max_requests=10, max_pages_domain=1, max_depth=2,
+            concurrency=1, delay=0, max_browser=0,
+        ),
+        fetch=fetch_run1,
+    )
+    try:
+        assert first.frontier.add(f"https://{host}/", depth=0, source="brave-search:en")
+        first.frontier.evidence(
+            Evidence(
+                host, "AnimeHub", "anime", ("en",), "brave-search", None, "web-lead", "url",
+            )
+        )
+        first.run()
+    finally:
+        first.close()
+
+    # Run 2 opens a fresh crawler and inspects internal pages whose titles do NOT
+    # repeat the word "anime"; they must inherit homepage_categories from SQLite.
+    def fetch_run2(url: str, _budget: object, **_kwargs: object) -> PageResponse:
+        if url.endswith("/robots.txt"):
+            return PageResponse(404, "text/plain", b"Not Found")
+        if url.endswith("/watch/aurora-ep-1"):
+            return PageResponse(
+                200, "text/html",
+                b'<title>Aurora Ep 1</title><div id="video-player" data-video="1"></div>',
+            )
+        if url.endswith("/watch/nebula-ep-1"):
+            return PageResponse(
+                200, "text/html",
+                b'<title>Nebula Ep 1</title><div class="anime-player"></div>',
+            )
+        raise AssertionError(f"unexpected fetch in run 2: {url}")
+
+    second = WebCrawler(
+        CrawlConfig(
+            state, report_path=tmp_path / "r2.sqlite",
+            max_requests=20, max_pages_domain=3, max_depth=2,
+            concurrency=1, delay=0, max_browser=0,
+        ),
+        fetch=fetch_run2,
+    )
+    try:
+        second.run()
+        records = second.frontier.records()
+    finally:
+        second.close()
+
+    ledger, _approved = classify(records, set(), set(), set(), set())
+    row = next(item for item in ledger if item["hostname"] == host)
+    assert row["onsite_content_pages"] == 2
+    assert row["review_eligible"] is True
+    assert row["eligibility_path"] == "web-original"
+
+
+def test_robots_cross_host_redirect_stays_fail_closed_and_queues_target(tmp_path: Path) -> None:
+    old = "old-stream.example.org"
+    new = "www.old-stream.example.org"
+    fetched: list[str] = []
+
+    def fetch(url: str, _budget: object, **_kwargs: object) -> PageResponse:
+        fetched.append(url)
+        if url == f"https://{old}/robots.txt":
+            return PageResponse(301, "text/plain", b"", f"https://{new}/robots.txt")
+        if url == f"https://{new}/robots.txt":
+            return PageResponse(200, "text/plain", b"User-agent: *\nAllow: /\n")
+        if url == f"https://{new}/sitemap.xml":
+            return PageResponse(404, "text/plain", b"")
+        if url == f"https://{new}/":
+            return PageResponse(
+                200, "text/html",
+                b"<title>Watch Anime Online</title>"
+                + b'<a href="/anime/crimson-blade">Crimson Blade</a>'
+                + b'<a href="/anime/silver-moon">Silver Moon</a>',
+            )
+        if url == f"https://{new}/anime/crimson-blade":
+            return PageResponse(
+                200, "text/html",
+                b"<title>Crimson Blade Anime</title>"
+                + b'<a href="/watch/crimson-ep-1">Episode 1</a>'
+                + b'<a href="/watch/crimson-ep-2">Episode 2</a>',
+            )
+        if url == f"https://{new}/anime/silver-moon":
+            return PageResponse(
+                200, "text/html",
+                b"<title>Silver Moon Anime</title>"
+                + b'<a href="/watch/silver-ep-1">Episode 1</a>'
+                + b'<a href="/watch/silver-ep-2">Episode 2</a>',
+            )
+        raise AssertionError(f"unexpected fetch: {url}")
+
+    crawler = WebCrawler(
+        CrawlConfig(
+            tmp_path / "state.sqlite", report_path=tmp_path / "report.sqlite",
+            max_requests=30, max_pages_domain=4, max_depth=2,
+            concurrency=1, delay=0, max_browser=0,
+        ),
+        fetch=fetch,
+    )
+    try:
+        assert crawler.frontier.add(f"https://{old}/", depth=0, source="joined-candidate")
+        crawler.run()
+        records = crawler.frontier.records()
+    finally:
+        crawler.close()
+
+    # Old host remained fail-closed (homepage never requested).
+    assert f"https://{old}/" not in fetched
+    # Target host was independently robots-checked, crawled, and qualified as web-original.
+    assert f"https://{new}/robots.txt" in fetched
+    assert f"https://{new}/" in fetched
+    ledger, _approved = classify(records, set(), set(), set(), set())
+    row = next(item for item in ledger if item["hostname"] == new)
+    assert row["review_eligible"] is True
+    assert row["eligibility_path"] == "web-original"
+
+
+def test_skip_hosts_prevents_crawling_already_in_pro_entries(tmp_path: Path) -> None:
+    state = tmp_path / "state.sqlite"
+    pro_host = "already-in-pro.example.org"
+    fresh_host = "fresh-anime.example.org"
+
+    frontier = Frontier(state)
+    try:
+        assert frontier.add(f"https://{pro_host}/anime/foo", depth=1, source=f"internal:{pro_host}", priority=90)
+        assert frontier.add(f"https://{fresh_host}/", depth=0, source="catalog", priority=35)
+    finally:
+        frontier.close()
+
+    fetched: list[str] = []
+
+    def fetch(url: str, _budget: object, **_kwargs: object) -> PageResponse:
+        fetched.append(url)
+        if url.endswith("/robots.txt"):
+            return PageResponse(404, "text/plain", b"")
+        if url.endswith("/sitemap.xml"):
+            return PageResponse(404, "text/plain", b"")
+        return PageResponse(200, "text/html", b"<title>Fresh Anime</title>")
+
+    crawler = WebCrawler(
+        CrawlConfig(
+            state, report_path=tmp_path / "report.sqlite",
+            max_requests=20, max_pages_domain=3, concurrency=1, delay=0, max_browser=0,
+        ),
+        fetch=fetch,
+        skip_hosts={pro_host},
+    )
+    try:
+        crawler.run()
+    finally:
+        crawler.close()
+
+    assert not any(pro_host in url for url in fetched)
+    assert f"https://{fresh_host}/" in fetched
+
+
+def test_robots_timeout_is_not_retried(tmp_path: Path) -> None:
+    calls: list[str] = []
+
+    def fetch(url: str, _budget: object, **_kwargs: object) -> PageResponse:
+        calls.append(url)
+        raise TimeoutError("timed out")
+
+    crawler = WebCrawler(
+        CrawlConfig(
+            tmp_path / "timeout.sqlite", report_path=tmp_path / "report.sqlite",
+            max_requests=10, concurrency=1, delay=0, max_browser=0,
+        ),
+        fetch=fetch,
+    )
+    try:
+        assert crawler.frontier.add("https://dead-host.example.org/", depth=0, source="joined-candidate")
+        crawler.run()
+        assert crawler.retries == 0
+    finally:
+        crawler.close()
+
+    assert calls == ["https://dead-host.example.org/robots.txt"]
+
+
+def test_permanent_error_uses_longer_backoff_than_transient_error(tmp_path: Path) -> None:
+    frontier = Frontier(tmp_path / "backoff.sqlite")
+    try:
+        assert frontier.add("https://dead.example.org/", depth=0, source="joined-candidate")
+        assert frontier.add("https://flaky.example.org/", depth=0, source="joined-candidate")
+        pages = {page.url: page for page in frontier.claim(2, max_pages_domain=1)}
+        now = time.time()
+        frontier.complete(pages["https://dead.example.org/"], "robots-dns-error")
+        frontier.complete(pages["https://flaky.example.org/"], "http-503")
+        dead_next = cast(tuple[float], frontier.conn.execute(
+            "SELECT next_check FROM frontier WHERE url='https://dead.example.org/'"
+        ).fetchone())[0]
+        flaky_next = cast(tuple[float], frontier.conn.execute(
+            "SELECT next_check FROM frontier WHERE url='https://flaky.example.org/'"
+        ).fetchone())[0]
+        assert dead_next - now >= 6 * 86400
+        assert 0.5 * 86400 <= flaky_next - now <= 1.5 * 86400
+    finally:
+        frontier.close()
+
+
+def test_ranked_links_skips_non_content_routes_and_collapses_query_variants() -> None:
+    markup = (
+        '<a href="/genre/anime">Anime Genre</a>'
+        '<a href="/tag/manga">Manga Tag</a>'
+        '<a href="/news/anime-2026">Anime News</a>'
+        '<a href="/shop/anime-figure">Anime Merch</a>'
+        '<a href="/search?q=anime">Search Anime</a>'
+        '<a href="/watch/hero-ep-1?server=1">Watch Hero Ep 1</a>'
+        '<a href="/watch/hero-ep-1?server=2">Watch Hero Ep 1 Mirror</a>'
+        '<a href="/watch/hero-ep-2">Watch Hero Ep 2</a>'
+    )
+    links = ranked_links(markup, "https://stream.example.org/", allow_opaque_internal=True)
+    assert links == (
+        "https://stream.example.org/watch/hero-ep-1?server=1",
+        "https://stream.example.org/watch/hero-ep-2",
+    )
+
+
+def test_active_anime_catalogs_share_ecosystem_family_without_double_counting() -> None:
+    by_name = {catalog.name: catalog for catalog in CATALOGS}
+    assert by_name["yuzono-anime"].family == "aniyomi"
+    assert by_name["mangayomi-anime-m2k3a"].family == "mangayomi"
+    assert by_name["mangayomi-anime-swakshan"].family == "mangayomi"
+
+    aniyomi_payload = [{"sources": [{"baseUrl": "https://animex.example.org", "name": "AnimeX", "lang": "en", "id": "1"}]}]
+    yuzono_records = parse_catalog(aniyomi_payload, by_name["yuzono-anime"])
+    old_aniyomi_records = parse_catalog(aniyomi_payload, by_name["aniyomi"])
+    assert yuzono_records[0].category == "anime"
+
+    # Appearing in both aniyomi and yuzono-anime is still 1 independent family.
+    ledger, approved = classify(yuzono_records + old_aniyomi_records, set(), set(), set(), set())
+    assert ledger[0]["independent_families"] == 1
+    assert approved == set()
+
+    mangayomi_payload = [{"baseUrl": "https://animey.example.org", "name": "AnimeY", "lang": "en", "id": 7}]
+    m_records = parse_catalog(mangayomi_payload, by_name["mangayomi-anime-m2k3a"])
+    assert m_records[0].category == "anime"
+
+
+def test_topical_hostname_hint_rejects_known_false_substrings() -> None:
+    assert has_topical_hostname_hint("aniwatch.to")
+    assert has_topical_hostname_hint("hianime.sx")
+    assert has_topical_hostname_hint("scan-manga.com")
+    assert not has_topical_hostname_hint("bienesraicesbucaramanga.com")
+    assert not has_topical_hostname_hint("birdmangaluru.in")
+    assert not has_topical_hostname_hint("biomangalica.com")
