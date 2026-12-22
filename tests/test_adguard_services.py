@@ -82,11 +82,11 @@ def test_downloader_converts_registry_before_publishing(
                 {"group": "gaming", "rules": ["||roblox.com^", "||steamcommunity.com^"]},
             ]}).encode()
 
-    def fake_get(*args: object, **kwargs: object) -> FakeResponse:
-        del args, kwargs
+    def fake_session_get(self: requests.Session, *args: object, **kwargs: object) -> FakeResponse:
+        del self, args, kwargs
         return FakeResponse()
 
-    monkeypatch.setattr(requests, "get", fake_get)
+    monkeypatch.setattr(requests.Session, "get", fake_session_get)
     monkeypatch.setenv("DOWNLOAD_DIR", str(tmp_path / "downloads"))
     def registry_only(category: str) -> dict[str, str]:
         assert category == "gaming"

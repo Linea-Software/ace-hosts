@@ -187,15 +187,17 @@ def download_source(
                             continue
                         handle.write(chunk)
                         progress.update(len(chunk))
+            staged_raw: Path | None = None
             if raw_cache is not None and cache_dir is not None and url not in raw_cache:
-                raw_copy = cache_dir / f"raw-{len(raw_cache)}.bin"
-                shutil.copyfile(tmp_name, raw_copy)
-                raw_cache[url] = raw_copy
+                staged_raw = cache_dir / f"raw-{len(raw_cache)}.bin"
+                shutil.copyfile(tmp_name, staged_raw)
             if postprocess is not None:
                 postprocess(Path(tmp_name))
             size = Path(tmp_name).stat().st_size
             if size == 0:
                 raise ValueError("empty response body")
+            if raw_cache is not None and staged_raw is not None and url not in raw_cache:
+                raw_cache[url] = staged_raw
             os.replace(tmp_name, dest)
             return size
         except (requests.RequestException, OSError, ValueError) as exc:
