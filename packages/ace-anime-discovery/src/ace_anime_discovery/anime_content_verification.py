@@ -79,6 +79,12 @@ _PAGE_IMAGE = re.compile(
     r"(?:page|chapter|reader|comic|manga)[-_ ]?\d{1,4}\b|(?:page|chapter)[-_ ]?(?:image|img)",
     re.I,
 )
+_IMAGE_URL_HINT = re.compile(
+    r"\.(?:avif|webp|jpe?g|png)(?:[?#]|$)",
+    re.I,
+)
+_HYDRATED_PAGE_KEYS = frozenset({"pages", "images", "chapterimages", "pageurls", "chapterpages"})
+_MAX_HYDRATED_JSON_CHARS = 96_000
 _ANIME_ROUTE_SEGMENTS = frozenset({
     "anime", "animes", "watch", "episode", "episodes", "ep", "stream",
     "ver", "guarda", "assistir", "regarder", "nonton", "izle", "ova", "ona",
@@ -153,6 +159,49 @@ def _schema_types(value: object) -> set[str]:
     return result
 
 
+def _hydrated_reader_images(value: object) -> int:
+    """Count image URLs in bounded SPA hydration JSON arrays under reader keys."""
+    found = 0
+    stack: list[tuple[object, int]] = [(value, 0)]
+    visited = 0
+    while stack and visited < 240 and found < MAX_IMAGES:
+        current, depth = stack.pop()
+        visited += 1
+        if depth >= 8:
+            continue
+        if isinstance(current, dict):
+            obj = cast(dict[str, object], current)
+            for key, child in obj.items():
+                if key.casefold() in _HYDRATED_PAGE_KEYS and isinstance(child, list):
+                    for item in cast(list[object], child)[:MAX_IMAGES]:
+                        candidate = ""
+                        if isinstance(item, str):
+                            candidate = item
+                        elif isinstance(item, dict):
+                            item_dict = cast(dict[str, object], item)
+                            for url_key in ("url", "src", "image", "img"):
+                                raw = item_dict.get(url_key)
+                                if isinstance(raw, str):
+                                    candidate = raw
+                                    break
+                        if candidate and _IMAGE_URL_HINT.search(candidate) and not candidate.startswith(
+                            ("data:", "javascript:")
+                        ):
+                            found += 1
+                            if found >= MAX_IMAGES:
+                                return found
+                elif isinstance(child, (dict, list)):
+                    stack.append((cast(object, child), depth + 1))
+        elif isinstance(current, list):
+            stack.extend((child, depth + 1) for child in cast(list[object], current)[:40])
+    return found
+
+
+def _first_srcset_url(raw: str) -> str:
+    first = raw.split(",", 1)[0].strip()
+    return first.split(" ", 1)[0].strip() if first else ""
+
+
 class _ContentParser:
     """Extract bounded structural observations from one Beautiful Soup tree."""
 
@@ -174,6 +223,7 @@ class _ContentParser:
         self.novel_paragraphs: int = 0
         self.novel_container: bool = False
         self.schema_types: set[str] = set()
+        self.hydrated_reader_images: int = 0
 
     @staticmethod
     def _classes(tag: Tag) -> str:
@@ -207,6 +257,16 @@ class _ContentParser:
             except (ValueError, TypeError, RecursionError):
                 continue
 
+        next_data = soup.find("script", id="__NEXT_DATA__")
+        if next_data is not None:
+            raw_next = next_data.get_text()[:_MAX_HYDRATED_JSON_CHARS]
+            try:
+                self.hydrated_reader_images = _hydrated_reader_images(
+                    cast(object, json.loads(raw_next))
+                )
+            except (ValueError, TypeError, RecursionError):
+                self.hydrated_reader_images = 0
+
         containers = soup.select("div, section, main, article")
         for tag in containers:
             marker = self._classes(tag)
@@ -229,8 +289,18 @@ class _ContentParser:
             source = (
                 image.get("src") or image.get("data-src")
                 or image.get("data-original") or image.get("data-lazy-src")
+                or image.get("data-img") or image.get("data-url")
+                or image.get("data-page-src") or image.get("data-cfsrc")
             )
             url = str(source or "")
+            if not url and image.get("srcset"):
+                url = _first_srcset_url(str(image.get("srcset") or ""))
+            if not url:
+                picture = image.find_parent("picture")
+                if picture is not None:
+                    pic_source = picture.find("source", srcset=True)
+                    if pic_source is not None:
+                        url = _first_srcset_url(str(pic_source.get("srcset") or ""))
             if not url or url.startswith(("data:", "javascript:")):
                 continue
             own = self._classes(image)
@@ -243,6 +313,8 @@ class _ContentParser:
                 " ".join((own, str(image.get("alt") or ""), url.rsplit("/", 1)[-1]))
             ):
                 self.reader_images += 1
+        if self.hydrated_reader_images > self.reader_images:
+            self.reader_images = min(MAX_IMAGES, self.hydrated_reader_images)
 
         for video in soup.select("video"):
             if video.get("src") or video.has_attr("controls") or video.get("data-src"):
@@ -335,6 +407,16 @@ def verify_content_page(
     # Bare "novel" is useful only when an actual chapter is readable.
     if _NOVEL_CHAPTER.search(prominent) and not categories and parser.novel_chars >= 140:
         categories.add("webnovel")
+    # Structural novel container + substantial longform chapter prose can verify
+    # a chapter page even when a multi-format site only tags anime/manga globally.
+    heading_and_path = " ".join((title, *parser.headings, unquote(parsed_url.path)))
+    if (
+        parser.novel_container
+        and parser.novel_paragraphs >= 3
+        and parser.novel_chars >= 400
+        and (_CHAPTER.search(heading_and_path) or _NOVEL_CHAPTER.search(heading_and_path))
+    ):
+        categories.add("webnovel")
     positives: set[str] = set()
     negatives: set[str] = set()
     types = parser.schema_types
@@ -360,6 +442,8 @@ def verify_content_page(
         positives.add("onsite_chapter_episode_links")
     if parser.reader_images:
         positives.add("reader_images")
+    if parser.hydrated_reader_images >= 2:
+        positives.add("hydrated_reader_images")
     if has_video_player:
         positives.add("playable_video")
     if parser.novel_chars >= 140 and parser.novel_paragraphs >= 2:

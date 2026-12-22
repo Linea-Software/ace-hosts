@@ -474,3 +474,62 @@ def test_continuous_scheduler_does_not_block_on_slow_host(tmp_path: Path) -> Non
     assert fast_done.is_set()
     assert finished_order.index("fast1") < finished_order.index("slow")
     assert finished_order.index("fast2") < finished_order.index("slow")
+
+
+def test_picture_srcset_and_hydrated_next_data_verify_reader() -> None:
+    picture_body = (
+        '<div class="manga-reader">'
+        '<picture><source srcset="https://cdn.example.org/p1.webp 1x, https://cdn.example.org/p1-2x.webp 2x">'
+        '<img alt="page 1"></picture>'
+        '<img srcset="https://cdn.example.org/p2.webp 1x">'
+        "</div>"
+    )
+    pic_res = verify_content_page(
+        _html("Starlight Manga Chapter 1", picture_body),
+        "https://reader.example.org/manga/starlight/chapter-1",
+    )
+    assert pic_res.verified
+    assert pic_res.codes == ("verified_reader",)
+
+    next_payload = (
+        '<script id="__NEXT_DATA__" type="application/json">'
+        '{"props":{"pageProps":{"chapter":{"pages":["https://cdn.example.org/001.webp","https://cdn.example.org/002.webp"]}}}}'
+        "</script>"
+    )
+    spa_res = verify_content_page(
+        _html("Skyblade Manhwa Chapter 5", next_payload),
+        "https://manhwa.example.org/series/skyblade/chapter-5",
+    )
+    assert spa_res.verified
+    assert spa_res.codes == ("verified_reader",)
+    assert "hydrated_reader_images" in spa_res.positive_signals
+
+    # Commerce/editorial pages remain hard-vetoed even with hydrated image arrays.
+    vetoed = verify_content_page(
+        _html("Skyblade Manhwa Review", next_payload),
+        "https://manhwa.example.org/blog/skyblade-review",
+    )
+    assert not vetoed.verified
+    assert "editorial_page" in vetoed.negative_signals
+
+
+def test_novel_container_with_substantial_chapter_prose_verifies() -> None:
+    para = "The traveler crossed the misty ridge before dawn, carrying the sealed lantern and map. " * 3
+    body = f'<div class="chapter-content"><p>{para}</p><p>{para}</p><p>{para}</p></div>'
+    res = verify_content_page(
+        _html("Ashen Crown - Chapter 14", body),
+        "https://library.example.org/series/ashen-crown/chapter-14",
+        homepage_categories=("manga",),
+    )
+    assert res.verified
+    assert res.codes == ("verified_novel_chapter",)
+    assert "webnovel" in res.categories
+
+    # Short/editorial articles without chapter context still fail.
+    blog_res = verify_content_page(
+        _html("Ashen Crown - Release Date", body),
+        "https://library.example.org/news/ashen-crown-release",
+        homepage_categories=("manga",),
+    )
+    assert not blog_res.verified
+    assert "editorial_page" in blog_res.negative_signals
