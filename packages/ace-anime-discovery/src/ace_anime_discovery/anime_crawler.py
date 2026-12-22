@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import cast
 from urllib.parse import quote, unquote, urljoin, urlsplit
 
-from ace_discovery_core.robots import RobotsCache
+from ace_discovery_core.robots import RobotsCache, RobotsCacheEntry
 
 from ace_anime_discovery.anime_browser import BrowserRenderer
 from ace_anime_discovery.anime_content_verification import (
@@ -198,11 +198,15 @@ class WebCrawler:
         self._last_host: dict[str, float] = {}
         self._host_delay: dict[str, float] = {}
         self._host_lock: threading.Lock = threading.Lock()
+        self._robots_pending_lock: threading.Lock = threading.Lock()
+        self._robots_pending: list[RobotsCacheEntry] = []
         self._robots_cache: RobotsCache = RobotsCache(
             default_delay=config.delay,
             max_seconds=config.max_seconds,
             agent=AGENT,
             on_delay=self._set_host_delay,
+            initial_entries=self.frontier.load_robots_cache(),
+            store_entry=self._queue_robots_entry,
         )
         self._robots_missing: set[str] = self._robots_cache.missing
         self._robots_failures: dict[str, str] = self._robots_cache.failures
@@ -233,7 +237,20 @@ class WebCrawler:
         self._http_errors: Counter[str] = Counter()
         self._http_latency: Counter[str] = Counter()
 
+    def _queue_robots_entry(self, entry: RobotsCacheEntry) -> None:
+        with self._robots_pending_lock:
+            self._robots_pending.append(entry)
+
+    def _flush_robots_cache(self) -> None:
+        with self._robots_pending_lock:
+            if not self._robots_pending:
+                return
+            batch = self._robots_pending
+            self._robots_pending = []
+        self.frontier.save_robots_cache(batch)
+
     def close(self) -> None:
+        self._flush_robots_cache()
         if self._http_client is not None:
             self._http_client.close()
         self.report.close()
@@ -559,6 +576,7 @@ class WebCrawler:
             )
 
     def _record(self, data: InspectedPage, browser: BrowserRenderer | None) -> None:
+        self._flush_robots_cache()
         page = data.page
         host = urlsplit(page.url).hostname or ""
         self._run_attempted_hosts.add(host)
@@ -763,6 +781,7 @@ class WebCrawler:
                         if self.budget.remaining():
                             exhausted = False
         finally:
+            self._flush_robots_cache()
             if browser is not None:
                 browser.close()
         stats = self.frontier.statistics()

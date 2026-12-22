@@ -12,7 +12,7 @@ import logging
 import sqlite3
 import time
 from collections import Counter
-from collections.abc import Collection
+from collections.abc import Collection, Iterable
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import cast
@@ -21,6 +21,8 @@ from urllib.parse import urlsplit
 from ace_anime_discovery.anime_crawl_policy import public_crawl_url
 from ace_anime_discovery.anime_diagnostics import source_group
 from ace_discovery_core.html_helpers import is_non_content_internal_url
+from ace_discovery_core.net import MAX_ROBOTS
+from ace_discovery_core.robots import ROBOTS_CACHE_TABLE_SQL, RobotsCacheEntry
 from ace_anime_discovery.http_client import normalize_url
 from ace_anime_discovery.taxonomy import CONTENT_TYPES, Evidence, is_shared, safe_hostname
 
@@ -203,7 +205,7 @@ class Frontier:
             self.conn.execute(
                 "ALTER TABLE evidence ADD COLUMN last_seen REAL NOT NULL DEFAULT 0"
             )
-        self.conn.executescript("""
+        self.conn.executescript(f"""
             CREATE INDEX IF NOT EXISTS frontier_recheck
                 ON frontier(status, next_check, priority DESC);
             CREATE TABLE IF NOT EXISTS domains (
@@ -216,6 +218,7 @@ class Frontier:
             CREATE TABLE IF NOT EXISTS input_fingerprints (
                 key TEXT PRIMARY KEY, digest TEXT NOT NULL
             );
+            {ROBOTS_CACHE_TABLE_SQL}
         """)
         version = cast(
             tuple[int] | None,
@@ -441,6 +444,52 @@ class Frontier:
             "INSERT OR IGNORE INTO frontier_scheduler_cursor(lane) VALUES(?)",
             [(lane,) for lane in range(4)],
         )
+
+    def load_robots_cache(self, now: float | None = None) -> list[RobotsCacheEntry]:
+        """Load unexpired persisted robots.txt entries and prune expired rows."""
+        cutoff = time.time() if now is None else now
+        with self.conn:
+            self.conn.execute("DELETE FROM robots_cache WHERE expires_at<=?", (cutoff,))
+        rows = cast(
+            list[tuple[str, str, str, str, float, str, float]],
+            self.conn.execute(
+                "SELECT host,status,body,failure,delay,redirect_target,expires_at "
+                "FROM robots_cache WHERE expires_at>?",
+                (cutoff,),
+            ).fetchall(),
+        )
+        return [
+            RobotsCacheEntry(host, status, body, failure, delay, redirect_target, expires_at)
+            for host, status, body, failure, delay, redirect_target, expires_at in rows
+        ]
+
+    def save_robots_cache(self, entries: Iterable[RobotsCacheEntry]) -> None:
+        """Persist robots.txt policy outcomes and pacing delays across runs."""
+        batch = [
+            (
+                entry.host,
+                entry.status,
+                entry.body[:MAX_ROBOTS],
+                entry.failure[:120],
+                float(entry.delay),
+                entry.redirect_target[:500],
+                float(entry.expires_at),
+            )
+            for entry in entries
+        ]
+        if not batch:
+            return
+        with self.conn:
+            self.conn.executemany(
+                "INSERT INTO robots_cache("
+                "host,status,body,failure,delay,redirect_target,expires_at"
+                ") VALUES(?,?,?,?,?,?,?) "
+                "ON CONFLICT(host) DO UPDATE SET "
+                "status=excluded.status,body=excluded.body,failure=excluded.failure,"
+                "delay=excluded.delay,redirect_target=excluded.redirect_target,"
+                "expires_at=excluded.expires_at",
+                batch,
+            )
 
     def close(self) -> None:
         self.conn.commit()

@@ -30,7 +30,7 @@ from ace_discovery_core.net import (
 )
 from ace_discovery_core.policy import public_crawl_url
 from ace_discovery_core.profile import CandidateRecord, CategoryProfile, VerificationResult
-from ace_discovery_core.robots import RobotsCache
+from ace_discovery_core.robots import RobotsCache, RobotsCacheEntry
 
 logger = logging.getLogger("ace-hosts.discovery-core")
 
@@ -96,10 +96,14 @@ class CategoryCrawler:
         self._host_lock: threading.Lock = threading.Lock()
         self._last_host: dict[str, float] = {}
         self._host_delay: dict[str, float] = {}
+        self._robots_pending_lock: threading.Lock = threading.Lock()
+        self._robots_pending: list[RobotsCacheEntry] = []
         self.robots: RobotsCache = RobotsCache(
             default_delay=config.delay,
             max_seconds=config.max_seconds,
             on_delay=self._set_host_delay,
+            initial_entries=self.frontier.load_robots_cache(),
+            store_entry=self._queue_robots_entry,
         )
         self.outcomes: Counter[str] = Counter()
         self._verified_homepages: set[str] = set()
@@ -109,7 +113,20 @@ class CategoryCrawler:
         with self._host_lock:
             self._host_delay[host] = delay
 
+    def _queue_robots_entry(self, entry: RobotsCacheEntry) -> None:
+        with self._robots_pending_lock:
+            self._robots_pending.append(entry)
+
+    def _flush_robots_cache(self) -> None:
+        with self._robots_pending_lock:
+            if not self._robots_pending:
+                return
+            batch = self._robots_pending
+            self._robots_pending = []
+        self.frontier.save_robots_cache(batch)
+
     def close(self) -> None:
+        self._flush_robots_cache()
         if self._http_client is not None:
             self._http_client.close()
         self.frontier.close()
@@ -214,6 +231,7 @@ class CategoryCrawler:
             return _Inspected(item, "", None, (), reason)
 
     def _record(self, data: _Inspected) -> None:
+        self._flush_robots_cache()
         item = data.item
         host = item.host
         if data.error:
@@ -300,6 +318,7 @@ class CategoryCrawler:
                     self._record(future.result())
                     if self.budget.remaining():
                         exhausted = False
+        self._flush_robots_cache()
         candidates = self.frontier.candidates()
         stats: dict[str, object] = {
             "category": self.profile.category,

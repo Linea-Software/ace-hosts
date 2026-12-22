@@ -673,3 +673,51 @@ def test_joined_and_outbound_redirects_respect_parent_caps(tmp_path: Path) -> No
         assert "catalog" in claimed
     finally:
         frontier.close()
+
+
+def test_robots_cache_persists_across_crawler_restarts(tmp_path: Path) -> None:
+    from ace_anime_discovery.anime_crawler import PageResponse
+
+    state = tmp_path / "robots-persist.sqlite"
+    host = "cached.example.org"
+    first_calls: list[str] = []
+
+    def fetch_first(url: str, _budget: object, **_kwargs: object) -> PageResponse:
+        first_calls.append(url)
+        if url.endswith("/robots.txt"):
+            return PageResponse(
+                200, "text/plain",
+                b"User-agent: *\nCrawl-delay: 3\nDisallow: /secret\nAllow: /\n",
+            )
+        return PageResponse(200, "text/html", b"<title>Home</title>")
+
+    c1 = WebCrawler(
+        CrawlConfig(state, report_path=tmp_path / "r1.sqlite", max_browser=0, delay=0, concurrency=1),
+        fetch=fetch_first,
+    )
+    try:
+        assert c1.frontier.add(f"https://{host}/", depth=0, source="catalog")
+        c1.run()
+    finally:
+        c1.close()
+    assert f"https://{host}/robots.txt" in first_calls
+
+    second_calls: list[str] = []
+
+    def fetch_second(url: str, _budget: object, **_kwargs: object) -> PageResponse:
+        second_calls.append(url)
+        if url.endswith("/robots.txt"):
+            raise AssertionError("robots.txt should be served from SQLite cache")
+        return PageResponse(200, "text/html", b"<title>Page</title>")
+
+    c2 = WebCrawler(
+        CrawlConfig(state, report_path=tmp_path / "r2.sqlite", max_browser=0, delay=0, concurrency=1),
+        fetch=fetch_second,
+    )
+    try:
+        assert c2._host_delay[host] == 3.0  # pyright: ignore[reportPrivateUsage]
+        assert c2._allowed(f"https://{host}/public")  # pyright: ignore[reportPrivateUsage]
+        assert not c2._allowed(f"https://{host}/secret")  # pyright: ignore[reportPrivateUsage]
+        assert second_calls == []
+    finally:
+        c2.close()

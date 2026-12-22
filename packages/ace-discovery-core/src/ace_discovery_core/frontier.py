@@ -4,16 +4,17 @@ from __future__ import annotations
 import json
 import sqlite3
 import time
-from collections.abc import Collection
+from collections.abc import Collection, Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
 from urllib.parse import urlsplit
 
 from ace_discovery_core.domain import safe_hostname
-from ace_discovery_core.net import normalize_url
+from ace_discovery_core.net import MAX_ROBOTS, normalize_url
 from ace_discovery_core.policy import public_crawl_url
 from ace_discovery_core.profile import CandidateRecord
+from ace_discovery_core.robots import ROBOTS_CACHE_TABLE_SQL, RobotsCacheEntry
 
 _LONG_BACKOFF_ERRORS = frozenset({
     "access denied", "robots denied or unavailable", "robots-access-denied",
@@ -79,11 +80,55 @@ class CategoryFrontier:
             );
             CREATE INDEX IF NOT EXISTS host_evidence_kind
                 ON host_evidence(host, kind);
-        """)
+        """ + ROBOTS_CACHE_TABLE_SQL)
         self.conn.execute("UPDATE frontier SET status='pending' WHERE status='inflight'")
         self.conn.commit()
         self._skip_hosts: set[str] = set()
         self._claimed_per_host: dict[str, int] = {}
+
+    def load_robots_cache(self, now: float | None = None) -> list[RobotsCacheEntry]:
+        cutoff = time.time() if now is None else now
+        with self.conn:
+            self.conn.execute("DELETE FROM robots_cache WHERE expires_at<=?", (cutoff,))
+        rows = cast(
+            list[tuple[str, str, str, str, float, str, float]],
+            self.conn.execute(
+                "SELECT host, status, body, failure, delay, redirect_target, expires_at "
+                + "FROM robots_cache WHERE expires_at>?",
+                (cutoff,),
+            ).fetchall(),
+        )
+        return [
+            RobotsCacheEntry(host, status, body, failure, delay, redirect_target, expires_at)
+            for host, status, body, failure, delay, redirect_target, expires_at in rows
+        ]
+
+    def save_robots_cache(self, entries: Iterable[RobotsCacheEntry]) -> None:
+        batch = [
+            (
+                entry.host,
+                entry.status,
+                entry.body[:MAX_ROBOTS],
+                entry.failure[:120],
+                float(entry.delay),
+                entry.redirect_target[:500],
+                float(entry.expires_at),
+            )
+            for entry in entries
+        ]
+        if not batch:
+            return
+        with self.conn:
+            self.conn.executemany(
+                "INSERT INTO robots_cache("
+                + "host, status, body, failure, delay, redirect_target, expires_at"
+                + ") VALUES (?, ?, ?, ?, ?, ?, ?) "
+                + "ON CONFLICT(host) DO UPDATE SET "
+                + "status=excluded.status, body=excluded.body, failure=excluded.failure, "
+                + "delay=excluded.delay, redirect_target=excluded.redirect_target, "
+                + "expires_at=excluded.expires_at",
+                batch,
+            )
 
     def close(self) -> None:
         self.conn.commit()

@@ -543,3 +543,87 @@ def test_html_truncation_vs_strict_rejection_for_robots_and_json() -> None:
             max_bytes=512,
             truncate=False,
         )
+
+
+def test_robots_cache_load_store_ttl_and_crawl_delay_persistence() -> None:
+    from ace_discovery_core.robots import (
+        ROBOTS_POLICY_TTL_SECONDS,
+        ROBOTS_TEMP_ERROR_TTL_SECONDS,
+        RobotsCacheEntry,
+    )
+
+    clock = [1000.0]
+    stored: dict[str, RobotsCacheEntry] = {}
+
+    def req_ok(url: str, *, max_bytes: int = 0) -> PageResponse:
+        del max_bytes
+        if "slow.example.org" in url:
+            return PageResponse(
+                200, "text/plain",
+                b"User-agent: *\nCrawl-delay: 5\nDisallow: /private\nAllow: /\n",
+            )
+        if "missing.example.org" in url:
+            return PageResponse(404, "text/plain", b"")
+        if "denied.example.org" in url:
+            return PageResponse(403, "text/plain", b"")
+        if "temp.example.org" in url:
+            return PageResponse(503, "text/plain", b"")
+        raise AssertionError(f"unexpected robots fetch: {url}")
+
+    first = RobotsCache(
+        default_delay=0.5,
+        max_seconds=30.0,
+        store_entry=lambda entry: stored.__setitem__(entry.host, entry),
+        now_fn=lambda: clock[0],
+    )
+    assert first.allowed("https://slow.example.org/watch/1", req_ok)
+    assert not first.allowed("https://slow.example.org/private/1", req_ok)
+    assert first.allowed("https://missing.example.org/a", req_ok)
+    assert not first.allowed("https://denied.example.org/a", req_ok)
+    assert not first.allowed("https://temp.example.org/a", req_ok)
+    assert stored["slow.example.org"].expires_at == 1000.0 + ROBOTS_POLICY_TTL_SECONDS
+    assert stored["slow.example.org"].delay == 5.0
+    assert stored["missing.example.org"].expires_at == 1000.0 + ROBOTS_POLICY_TTL_SECONDS
+    assert stored["denied.example.org"].expires_at == 1000.0 + ROBOTS_POLICY_TTL_SECONDS
+    assert stored["temp.example.org"].expires_at == 1000.0 + ROBOTS_TEMP_ERROR_TTL_SECONDS
+
+    # Advance 2 hours: all entries are cache hits, disallow/denial and crawl-delay preserved.
+    clock[0] += 2 * 3600.0
+    delays: dict[str, float] = {}
+
+    def fail_if_fetched(url: str, *, max_bytes: int = 0) -> PageResponse:
+        del max_bytes
+        raise AssertionError(f"should hit robots cache: {url}")
+
+    second = RobotsCache(
+        default_delay=0.5,
+        max_seconds=30.0,
+        on_delay=lambda host, delay: delays.__setitem__(host, delay),
+        initial_entries=list(stored.values()),
+        now_fn=lambda: clock[0],
+    )
+    assert second.allowed("https://slow.example.org/watch/1", fail_if_fetched)
+    assert not second.allowed("https://slow.example.org/private/1", fail_if_fetched)
+    assert delays["slow.example.org"] == 5.0
+    assert second.allowed("https://missing.example.org/a", fail_if_fetched)
+    assert not second.allowed("https://denied.example.org/a", fail_if_fetched)
+    assert not second.allowed("https://temp.example.org/a", fail_if_fetched)
+
+    # Advance 2 days: temp error expires and is refetched; 7-day policy entries still hit.
+    clock[0] += 2 * 86400.0
+    refetched: list[str] = []
+
+    def req_temp_only(url: str, *, max_bytes: int = 0) -> PageResponse:
+        del max_bytes
+        refetched.append(url)
+        return PageResponse(404, "text/plain", b"")
+
+    third = RobotsCache(
+        default_delay=0.5,
+        max_seconds=30.0,
+        initial_entries=list(stored.values()),
+        now_fn=lambda: clock[0],
+    )
+    assert third.allowed("https://slow.example.org/watch/1", req_temp_only)
+    assert third.allowed("https://temp.example.org/a", req_temp_only)
+    assert refetched == ["https://temp.example.org/robots.txt"]
