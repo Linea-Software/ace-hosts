@@ -10,7 +10,13 @@ from typing_extensions import override
 
 from ace_anime_discovery.anime_crawl_policy import public_crawl_url
 from ace_anime_discovery.http_client import MAX_HTML, normalize_url
-from ace_anime_discovery.taxonomy import content_page_path, is_shared, site_categories
+from ace_anime_discovery.taxonomy import (
+    SEARCH_QUERY_KEYS,
+    SKIP_INTERNAL_SEGMENTS,
+    content_page_path,
+    is_shared,
+    site_categories,
+)
 
 MAX_DIRECTORY_LINKS = 400
 MAX_HTML_BYTES = 1_000_000
@@ -38,16 +44,8 @@ MISSING_ROBOTS_TITLE = re.compile(
 
 # Skip listing, search, news and shop routes on the same host before enqueueing
 # so each site's per-run page quota goes to real series/episode/chapter pages.
-_SKIP_INTERNAL_SEGMENTS = frozenset({
-    "search", "searches", "category", "categories", "tag", "tags",
-    "genre", "genres", "directory", "browse", "archives", "archive",
-    "collections", "filter", "filters",
-    "news", "blog", "blogs", "article", "articles", "posts", "post",
-    "reviews", "review", "interviews", "interview", "press",
-    "shop", "store", "product", "products", "merch", "merchandise",
-    "cart", "checkout", "collections-shop",
-})
-_SEARCH_QUERY_KEYS = frozenset({"q", "s", "search", "query"})
+_SKIP_INTERNAL_SEGMENTS = SKIP_INTERNAL_SEGMENTS
+_SEARCH_QUERY_KEYS = SEARCH_QUERY_KEYS
 
 
 def missing_robots_html(body: bytes) -> bool:

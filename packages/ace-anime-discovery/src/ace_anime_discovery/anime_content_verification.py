@@ -16,7 +16,13 @@ from urllib.parse import parse_qs, unquote, urljoin, urlsplit
 from bs4 import BeautifulSoup, Tag
 from bs4.element import NavigableString
 
-from ace_anime_discovery.taxonomy import CATEGORY_PATTERNS, CONTENT_TYPES
+from ace_anime_discovery.taxonomy import (
+    CATEGORY_PATTERNS,
+    CONTENT_TYPES,
+    NEWS_SEGMENTS,
+    NON_CONTENT_SEGMENTS,
+    SHOP_SEGMENTS,
+)
 
 MAX_HTML_CHARS = 650_000
 MAX_TITLE_CHARS = 200
@@ -78,19 +84,9 @@ _ANIME_ROUTE_SEGMENTS = frozenset({
     "ver", "guarda", "assistir", "regarder", "nonton", "izle", "ova", "ona",
 })
 
-_NON_CONTENT_SEGMENTS = frozenset({
-    "search", "searches", "category", "categories", "tag", "tags",
-    "genre", "genres", "directory", "browse", "archives", "archive",
-    "collections", "filter", "filters",
-})
-_NEWS_SEGMENTS = frozenset({
-    "news", "blog", "blogs", "article", "articles", "posts", "post",
-    "reviews", "review", "interviews", "interview", "press",
-})
-_SHOP_SEGMENTS = frozenset({
-    "shop", "store", "product", "products", "merch", "merchandise",
-    "cart", "checkout", "collections-shop",
-})
+_NON_CONTENT_SEGMENTS = NON_CONTENT_SEGMENTS
+_NEWS_SEGMENTS = NEWS_SEGMENTS
+_SHOP_SEGMENTS = SHOP_SEGMENTS
 _ERROR_TITLE = re.compile(
     r"^(?:404|403|not found|access denied|just a moment|error|"
     r"under construction|coming soon)\b",

@@ -22,6 +22,22 @@ CONTENT_TYPES = frozenset({
     "webnovel", "scanlation",
 })
 
+NON_CONTENT_SEGMENTS = frozenset({
+    "search", "searches", "category", "categories", "tag", "tags",
+    "genre", "genres", "directory", "browse", "archives", "archive",
+    "collections", "filter", "filters",
+})
+NEWS_SEGMENTS = frozenset({
+    "news", "blog", "blogs", "article", "articles", "posts", "post",
+    "reviews", "review", "interviews", "interview", "press",
+})
+SHOP_SEGMENTS = frozenset({
+    "shop", "store", "product", "products", "merch", "merchandise",
+    "cart", "checkout", "collections-shop",
+})
+SEARCH_QUERY_KEYS = frozenset({"q", "s", "search", "query"})
+SKIP_INTERNAL_SEGMENTS = NON_CONTENT_SEGMENTS | NEWS_SEGMENTS | SHOP_SEGMENTS
+
 # Reject embedded substrings (e.g. Bucaramanga, Mangaluru, animation).
 CATEGORY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("anime", re.compile(
