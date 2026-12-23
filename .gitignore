@@ -33,3 +33,4 @@ hosts/*
 .tmp-out/
 .temp/
 *.tmp
+temp/
