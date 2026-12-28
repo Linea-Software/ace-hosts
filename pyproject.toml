@@ -36,7 +36,7 @@ ace-hosts-build-site-packs = "scripts.build_site_packs:main"
 
 [dependency-groups]
 dev = [
-    "basedpyright==1.40.2",
+    "basedpyright==1.40.3",
     "pytest==9.2.0",
 ]
 
