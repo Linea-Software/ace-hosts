@@ -4,6 +4,7 @@ from pathlib import Path
 
 import pytest
 
+from scripts import utils
 from scripts.validate_tier_coverage import validate_tier_coverage
 
 
@@ -32,3 +33,10 @@ def test_rejects_missing_or_empty_sources(tmp_path: Path) -> None:
     (tmp_path / "pro.txt").write_text("one.example\n")
     with pytest.raises(ValueError, match="Free list is empty"):
         validate_tier_coverage(tmp_path, (("free", "pro"),))
+
+
+def test_adult_free_excludes_all_adult_extended_exceptions() -> None:
+    exceptions_dir = utils.PROJECT_ROOT / "exceptions"
+    adult_exceptions = set(utils.iter_domains(exceptions_dir / "adult.txt"))
+    extended_exceptions = set(utils.iter_domains(exceptions_dir / "adult-extended.txt"))
+    assert extended_exceptions <= adult_exceptions
