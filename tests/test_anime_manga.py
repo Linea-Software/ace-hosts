@@ -2,15 +2,20 @@
 
 from __future__ import annotations
 
-import sqlite3
+import struct
 import zipfile
 from pathlib import Path
-from typing import cast
 
 import pytest
 
 from scripts import merge_hosts, source_catalog, utils
-from scripts.build_site_packs import SITE_PACKS, build_site_pack
+from scripts.build_site_packs import (
+    ACEP_HEADER_FORMAT,
+    ACEP_MAGIC,
+    PACK_FILE_NAME,
+    SITE_PACKS,
+    build_site_pack,
+)
 
 
 def test_anime_manga_sources_and_pack_are_registered():
@@ -63,9 +68,10 @@ def test_merge_includes_seeds_and_category_specific_exceptions(
     definition = next(pack for pack in SITE_PACKS if pack.category == "anime-manga")
     result = build_site_pack(definition, tmp_path / "hosts", tmp_path / "release")
     with zipfile.ZipFile(result) as archive:
-        archive.extract("pack.db", tmp_path / "extracted")
-    with sqlite3.connect(tmp_path / "extracted" / "pack.db") as conn:
-        count = cast(tuple[int], conn.execute("SELECT COUNT(*) FROM entries").fetchone())[0]
+        data = archive.read(PACK_FILE_NAME)
+    header = struct.unpack(ACEP_HEADER_FORMAT, data[:64])
+    assert header[0] == ACEP_MAGIC
+    count = header[4]
     assert count == len(entries)
 
 

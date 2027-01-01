@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import json
-import sqlite3
+import struct
 import zipfile
 from pathlib import Path
 from typing import cast
@@ -12,7 +12,13 @@ import requests
 
 from scripts import anime_discovery as discovery
 from scripts import merge_hosts, source_catalog, utils
-from scripts.build_site_packs import SITE_PACKS, build_site_pack
+from scripts.build_site_packs import (
+    ACEP_HEADER_FORMAT,
+    ACEP_MAGIC,
+    PACK_FILE_NAME,
+    SITE_PACKS,
+    build_site_pack,
+)
 
 
 @pytest.mark.parametrize(("url", "expected"), [
@@ -183,12 +189,14 @@ def test_end_to_end_reviewed_anime_merge_and_pack(tmp_path: Path, monkeypatch: p
     definition = next(p for p in SITE_PACKS if p.pack_id == "pack-anime-manga-pro")
     archive = build_site_pack(definition, tmp_path / "hosts", tmp_path / "packs")
     with zipfile.ZipFile(archive) as zip_file:
-        assert zip_file.namelist() == ["pack.db"]
-        zip_file.extract("pack.db", tmp_path / "pack")
-    with sqlite3.connect(tmp_path / "pack" / "pack.db") as connection:
-        assert connection.execute("SELECT entry_count FROM pack_meta").fetchone() == (3,)
-        assert connection.execute("SELECT id FROM pack_meta").fetchone() == (
-            "pack-anime-manga-pro",)
+        assert zip_file.namelist() == [PACK_FILE_NAME]
+        data = zip_file.read(PACK_FILE_NAME)
+    header = struct.unpack(ACEP_HEADER_FORMAT, data[:64])
+    assert header[0] == ACEP_MAGIC
+    assert header[4] == 3
+    meta_len = header[6]
+    meta = cast(dict[str, str], json.loads(data[64 : 64 + meta_len].decode("utf-8")))
+    assert meta["id"] == "pack-anime-manga-pro"
 
 
 def test_anime_never_falls_back_to_raw_joined(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):

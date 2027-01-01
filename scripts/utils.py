@@ -44,6 +44,8 @@ RESERVED_DOMAINS: frozenset[str] = frozenset(
 _DOMAIN_RE = re.compile(
     r"^(?=.{1,253}$)[a-z0-9](?:[a-z0-9_-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9_-]{0,61}[a-z0-9])?)*$"
 )
+_SCHEME_RE = re.compile(r"^[a-z][a-z0-9+.-]*://", re.IGNORECASE)
+_COMMON_HOSTS_IPS = frozenset({"0.0.0.0", "127.0.0.1", "::", "::1"})
 
 DEFAULTS: dict[str, str] = {
     "SOURCES": "",
@@ -104,30 +106,34 @@ def is_valid_domain(domain: str) -> bool:
 def extract_domains(line: str) -> list[str]:
     """Extract all domains from a single hosts/adblock-style line."""
     line = line.strip()
-    if not line or line.startswith("#"):
+    if not line or line[0] == "#":
         return []
     if "#" in line:
         line = line.split("#", 1)[0].strip()
-    if not line:
-        return []
+        if not line:
+            return []
     if line.startswith("||"):
         line = line[2:].split("^", 1)[0]
-    line = re.sub(r"^[a-z][a-z0-9+.-]*://", "", line, flags=re.IGNORECASE)
-    line = line.split("/", 1)[0]
-    line = line.lstrip("*.")
+    if "://" in line:
+        line = _SCHEME_RE.sub("", line)
+    if "/" in line:
+        line = line.split("/", 1)[0]
+    if line.startswith(("*", ".")):
+        line = line.lstrip("*.")
     if not line:
         return []
 
     domains: list[str] = []
     for token in line.split():
         token = token.strip(".,;")
-        if not token:
+        if not token or token in _COMMON_HOSTS_IPS:
             continue
-        try:
-            ipaddress.ip_address(token)
-            continue
-        except ValueError:
-            pass
+        if ":" in token or (token[0].isdigit() and token.replace(".", "").isdigit()):
+            try:
+                ipaddress.ip_address(token)
+                continue
+            except ValueError:
+                pass
         domain = token.rstrip(".").lower()
         if domain in RESERVED_DOMAINS or not is_valid_domain(domain):
             continue

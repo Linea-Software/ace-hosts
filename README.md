@@ -34,7 +34,7 @@ source manifest, and each release asset has an unambiguous category name.
 
 Every category is published as one merged file, for example `adult.txt`,
 `adult-extended.txt`, `gaming.txt`, and `social.txt`. Ace-managed categories also
-produce one SQLite backup ZIP such as `site-pack-adult-free.zip` or
+produce one ACEP v1 site-pack ZIP such as `site-pack-adult-free.zip` or
 `site-pack-gaming-free.zip`. Chunked release assets are no longer produced.
 
 ## Features
@@ -138,7 +138,7 @@ hosts/
 └── sha256_checksums.txt   # release workflow
 ```
 
-Each `site-pack-*.zip` contains exactly one `pack.db` SQLite database.
+Each `site-pack-*.zip` is a `ZIP_DEFLATED` archive containing exactly one `pack.acep` binary file (`ACEP` v1).
 
 ## Pipeline
 
@@ -150,7 +150,7 @@ flowchart LR
     D --> E[dedupe + global whitelist + category exceptions + sort]
     E --> F[category merged file]
     F --> G[build_site_packs.py]
-    G --> H[site-pack ZIP with pack.db]
+    G --> H[site-pack ZIP with pack.acep]
     F --> I[validate_release_assets.py]
     H --> I
 ```
@@ -198,10 +198,9 @@ other subdomains. When running the built-in pipeline, optional reviewed
 
 ### `build_site_packs.py`
 
-Builds Ace Engine-compatible SQLite backups from merged category files. Each
-output is one `site-pack-*.zip` containing a single `pack.db`. The database uses
-Ace's XXH3-64 host hashing convention and the engine's current `entries` and
-`pack_meta` schema.
+Builds Ace Engine-compatible ACEP v1 site-pack archives from merged category files. Each
+output is one `ZIP_DEFLATED` `site-pack-*.zip` containing a single `pack.acep` binary file
+using Ace's unsigned XXH3-64 hashing convention (`version = 1`).
 
 Use `--pack PACK_ID` to build a subset, `--hosts-dir PATH` to read merged inputs
 from another directory, and `--output-dir PATH` to choose the ZIP destination.

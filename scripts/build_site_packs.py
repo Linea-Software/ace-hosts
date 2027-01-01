@@ -1,10 +1,12 @@
-"""Build Ace Engine-compatible SQLite site-pack backups from ace-hosts outputs."""
+"""Build Ace Engine-compatible ACEP v1 site-pack archives from ace-hosts outputs."""
 
 from __future__ import annotations
 
 import argparse
+import hashlib
+import json
 import shutil
-import sqlite3
+import struct
 import sys
 import tempfile
 import zipfile
@@ -12,7 +14,6 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import cast
 
 import xxhash
 
@@ -23,8 +24,15 @@ from scripts.utils import extract_domains
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_HOSTS_DIR = PROJECT_ROOT / "hosts"
-INSERT_BATCH_SIZE = 50_000
-PACK_FORMAT_VERSION = "1.0"
+
+PACK_FILE_NAME = "pack.acep"
+ACEP_MAGIC = b"ACEP"
+ACEP_FORMAT_VERSION = 1
+ACEP_HEADER_FORMAT = "<4sHBBQqII32s"
+ACEP_LAYOUT_FLAT64 = 0
+ACEP_LAYOUT_BUCKETED16X48 = 1
+BUCKETED_THRESHOLD = 32_768
+BUCKET_COUNT = 65_536
 
 
 @dataclass(frozen=True)
@@ -59,111 +67,130 @@ SITE_PACKS: tuple[SitePackDefinition, ...] = (
     SitePackDefinition("pack-dating-pro", "Dating Websites — Pro", "dating"),
 )
 
-_SCHEMA_SQL = """
-CREATE TABLE IF NOT EXISTS entries (
-    host_hash INTEGER PRIMARY KEY NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS pack_meta (
-    id TEXT PRIMARY KEY NOT NULL,
-    format_version TEXT NOT NULL,
-    name TEXT,
-    entry_count INTEGER NOT NULL DEFAULT 0,
-    built_at TEXT NOT NULL
-);
-
-CREATE TRIGGER IF NOT EXISTS pack_meta_validate_entry_count_on_insert
-AFTER INSERT ON pack_meta
-WHEN NEW.entry_count <> (SELECT COUNT(*) FROM entries)
-BEGIN
-    SELECT RAISE(ABORT, 'pack_meta.entry_count must equal the entries row count');
-END;
-
-CREATE TRIGGER IF NOT EXISTS pack_meta_validate_entry_count_on_update
-AFTER UPDATE OF entry_count ON pack_meta
-WHEN NEW.entry_count <> (SELECT COUNT(*) FROM entries)
-BEGIN
-    SELECT RAISE(ABORT, 'pack_meta.entry_count must equal the entries row count');
-END;
-"""
-
 
 def xxh3_host_hash(host: str) -> int:
-    """Return the signed SQLite INTEGER representation of Ace's XXH3-64 hash."""
-    value = xxhash.xxh3_64_intdigest(host.encode("utf-8"))
-    return value if value < 2**63 else value - 2**64
+    """Return the unsigned 64-bit XXH3-64 hash used by ACEP v1."""
+    return xxhash.xxh3_64_intdigest(host.encode("utf-8"))
 
 
 def iter_host_hashes(hosts_file: Path) -> Iterable[int]:
-    """Yield Ace-compatible hashes for every valid domain in a merged hosts file."""
+    """Yield ACEP v1 unsigned hashes for every valid domain in a merged hosts file."""
     with hosts_file.open("r", encoding="utf-8-sig", errors="replace") as handle:
         for line in handle:
             for domain in extract_domains(line):
                 yield xxh3_host_hash(domain)
 
 
-def build_pack_database(
-    definition: SitePackDefinition,
-    hosts_file: Path,
-    db_path: Path,
+def _resolve_built_at_unix(built_at: int | str | None) -> int:
+    if built_at is None:
+        return int(datetime.now(timezone.utc).timestamp())
+    if isinstance(built_at, int):
+        return built_at
+    parsed = datetime.fromisoformat(built_at.replace("Z", "+00:00"))
+    return int(parsed.astimezone(timezone.utc).timestamp())
+
+
+def write_acep_file(
+    output_path: Path,
+    hashes: Iterable[int],
     *,
-    built_at: str | None = None,
+    pack_id: str,
+    name: str | None = None,
+    built_at: int | str | None = None,
 ) -> int:
-    """Build one pack.db and return its unique entry count."""
-    if not hosts_file.is_file():
-        raise FileNotFoundError(f"missing merged hosts file: {hosts_file}")
+    """Write one deterministic ACEP v1 file and return its unique entry count."""
+    unique_hashes = sorted(set(hashes))
+    entry_count = len(unique_hashes)
+    built_at_unix = _resolve_built_at_unix(built_at)
 
-    db_path.parent.mkdir(parents=True, exist_ok=True)
-    if db_path.exists():
-        db_path.unlink()
+    meta_obj: dict[str, str] = {"id": pack_id}
+    if name is not None:
+        meta_obj["name"] = name
+    meta_bytes = json.dumps(
+        meta_obj,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    ).encode("utf-8")
+    padding_len = (8 - (len(meta_bytes) % 8)) % 8
+    padding = b"\x00" * padding_len
 
-    connection = sqlite3.connect(db_path)
-    try:
-        connection.executescript(_SCHEMA_SQL)
-        connection.execute("PRAGMA synchronous = OFF")
-        connection.execute("PRAGMA journal_mode = MEMORY")
+    hasher = hashlib.sha256()
+    hasher.update(meta_bytes)
+    if padding:
+        hasher.update(padding)
 
-        batch: list[tuple[int]] = []
-        for host_hash in iter_host_hashes(hosts_file):
-            batch.append((host_hash,))
-            if len(batch) >= INSERT_BATCH_SIZE:
-                connection.executemany(
-                    "INSERT OR IGNORE INTO entries(host_hash) VALUES (?)",
-                    batch,
-                )
-                batch.clear()
-        if batch:
-            connection.executemany(
-                "INSERT OR IGNORE INTO entries(host_hash) VALUES (?)",
-                batch,
-            )
+    if entry_count < BUCKETED_THRESHOLD:
+        layout = ACEP_LAYOUT_FLAT64
+        payload_chunks: list[bytes | bytearray] = [
+            struct.pack(f"<{entry_count}Q", *unique_hashes)
+        ]
+        hasher.update(payload_chunks[0])
+    else:
+        layout = ACEP_LAYOUT_BUCKETED16X48
+        counts = [0] * BUCKET_COUNT
+        for value in unique_hashes:
+            counts[value >> 48] += 1
+        offsets: list[int] = [0] * (BUCKET_COUNT + 1)
+        running = 0
+        for bucket_index, bucket_count in enumerate(counts):
+            offsets[bucket_index] = running
+            running += bucket_count
+        offsets[BUCKET_COUNT] = running
 
-        count_row = cast(
-            tuple[int],
-            connection.execute("SELECT COUNT(*) FROM entries").fetchone(),
-        )
-        entry_count = count_row[0]
-        timestamp = built_at or datetime.now(timezone.utc).isoformat().replace(
-            "+00:00", "Z"
-        )
-        connection.execute(
-            """
-            INSERT INTO pack_meta(id, format_version, name, entry_count, built_at)
-            VALUES (?, ?, ?, ?, ?)
-            """,
-            (
-                definition.pack_id,
-                PACK_FORMAT_VERSION,
-                definition.name,
-                entry_count,
-                timestamp,
-            ),
-        )
-        connection.commit()
-    finally:
-        connection.close()
+        raw_offsets = struct.pack(f"<{BUCKET_COUNT + 1}I", *offsets)
+        suffixes = bytearray(entry_count * 6)
+        write_pos = 0
+        for value in unique_hashes:
+            suffixes[write_pos : write_pos + 6] = value.to_bytes(8, "little")[:6]
+            write_pos += 6
+
+        hasher.update(raw_offsets)
+        hasher.update(suffixes)
+        payload_chunks = [raw_offsets, suffixes]
+
+    header = struct.pack(
+        ACEP_HEADER_FORMAT,
+        ACEP_MAGIC,
+        ACEP_FORMAT_VERSION,
+        layout,
+        0,
+        entry_count,
+        built_at_unix,
+        len(meta_bytes),
+        0,
+        hasher.digest(),
+    )
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    with output_path.open("wb") as handle:
+        handle.write(header)
+        handle.write(meta_bytes)
+        if padding:
+            handle.write(padding)
+        for chunk in payload_chunks:
+            handle.write(chunk)
 
     return entry_count
+
+
+def build_pack_file(
+    definition: SitePackDefinition,
+    hosts_file: Path,
+    pack_path: Path,
+    *,
+    built_at: int | str | None = None,
+) -> int:
+    """Build one pack.acep from a merged hosts file and return its unique entry count."""
+    if not hosts_file.is_file():
+        raise FileNotFoundError(f"missing merged hosts file: {hosts_file}")
+    return write_acep_file(
+        pack_path,
+        iter_host_hashes(hosts_file),
+        pack_id=definition.pack_id,
+        name=definition.name,
+        built_at=built_at,
+    )
 
 
 def build_site_pack(
@@ -171,7 +198,7 @@ def build_site_pack(
     hosts_dir: Path = DEFAULT_HOSTS_DIR,
     output_dir: Path = DEFAULT_HOSTS_DIR,
 ) -> Path:
-    """Build one release ZIP containing a single Ace-compatible pack.db."""
+    """Build one release ZIP_DEFLATED archive containing a single pack.acep."""
     hosts_file = hosts_dir / f"{definition.category}.txt"
     if definition.category in STARTER_CATEGORIES:
         # These intentionally tiny Free presets are maintained in source control
@@ -186,18 +213,18 @@ def build_site_pack(
     # Keep the staging ZIP on the destination filesystem so replace() remains
     # an atomic publication even when the system temp directory is elsewhere.
     with tempfile.TemporaryDirectory(prefix="ace-hosts-site-pack-", dir=output_dir) as temp_dir:
-        db_path = Path(temp_dir) / "pack.db"
-        build_pack_database(definition, hosts_file, db_path)
+        pack_path = Path(temp_dir) / PACK_FILE_NAME
+        build_pack_file(definition, hosts_file, pack_path)
 
         temp_zip = Path(temp_dir) / definition.asset_name
         with zipfile.ZipFile(
             temp_zip,
             "w",
             compression=zipfile.ZIP_DEFLATED,
-            compresslevel=9,
+            compresslevel=6,
             allowZip64=True,
         ) as archive:
-            archive.write(db_path, arcname="pack.db")
+            archive.write(pack_path, arcname=PACK_FILE_NAME)
         temp_zip.replace(output_path)
 
     return output_path
@@ -222,7 +249,7 @@ class BuildSitePackArgs(argparse.Namespace):
 
 def parse_args(argv: list[str] | None = None) -> BuildSitePackArgs:
     parser = argparse.ArgumentParser(
-        description="Build Ace Engine-compatible SQLite site-pack ZIPs."
+        description="Build Ace Engine-compatible ACEP v1 site-pack ZIPs."
     )
     parser.add_argument(
         "--hosts-dir",

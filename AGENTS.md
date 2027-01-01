@@ -4,7 +4,7 @@
 
 The project began as a new implementation of the adult-list tools in the archived [`columndeeply/hosts`](https://github.com/columndeeply/hosts) project.
 It now builds separate curated categories for anime, manga, manhwa, manhua, messaging, gaming, social, news, forums, sports, and AI tools.
-It also builds Ace Engine-compatible SQLite site-pack ZIPs.
+It also builds Ace Engine-compatible ACEP v1 site-pack ZIPs.
 
 This project is in the `ace-project` monorepo directory.
 However, **ace-hosts is a separate Git repository** (`C:\Projects\ace-project\ace-hosts`).
@@ -40,7 +40,7 @@ ace-hosts/
 │   ├── utils.py             # Parsing, validation, config, logging, atomic writes
 │   ├── download_sources.py  # Atomic category downloads + success manifests
 │   ├── merge_hosts.py       # Category merge/dedupe/whitelist/sort
-│   ├── build_site_packs.py  # Ace-compatible SQLite pack.db ZIP generation
+│   ├── build_site_packs.py  # Ace-compatible ACEP v1 pack.acep ZIP generation
 │   ├── validate_category_outputs.py # Streaming source/hosts/attribution release guard
 │   └── validate_release_assets.py # 2 GiB release-asset guard
 ├── tests/                   # pytest suite — must never touch the network
@@ -86,9 +86,9 @@ Their entry points call `scripts.*:main`.
 4. `validate_category_outputs.py` runs before site-pack generation.
    In one streaming pass, it checks current success manifests, entry counts, and sorted unique output.
    It also checks category exclusions and upstream-license attribution.
-5. `build_site_packs.py` hashes merged domains with XXH3-64.
-   It writes the exact Ace Engine SQLite schema with the `entries` and `pack_meta` tables.
-   For each managed pack, it publishes one `site-pack-*.zip` file that contains `pack.db`.
+5. `build_site_packs.py` hashes merged domains with XXH3-64 (unsigned `u64`).
+   It writes the deterministic ACEP v1 binary format (`Flat64` below 32,768 entries, `Bucketed16x48` at or above) with SHA-256 payload integrity.
+   For each managed pack, it publishes one `ZIP_DEFLATED` `site-pack-*.zip` file that contains `pack.acep`.
 6. `validate_release_assets.py` checks generated release files before GitHub publishes a release.
    It rejects files larger than 2 GiB.
 
@@ -121,10 +121,9 @@ Their entry points call `scripts.*:main`.
 
 ## Known Pitfalls
 
-- **Site-pack compatibility:** Keep the schema and hash representation byte-for-byte compatible with ace-engine.
-  Store XXH3-64 hashes as signed SQLite INTEGER values.
-  Keep `format_version = 1.0`.
-  Name the ZIP entry exactly `pack.db`.
+- **Site-pack compatibility:** Keep the ACEP v1 binary header, canonical metadata JSON, and hash representation byte-for-byte compatible with ace-engine (`ace-blocker/docs/SITE_PACK_FORMAT.md`).
+  Store unsigned XXH3-64 hashes in little-endian (`version = 1`).
+  Name the ZIP entry exactly `pack.acep` and compress with `ZIP_DEFLATED`.
 - **Release size:** GitHub release assets must remain in single files.
   The release workflow must stop before publication if a generated file exceeds 2 GiB.
 - **Windows globs:** Windows shells do not expand glob patterns.
